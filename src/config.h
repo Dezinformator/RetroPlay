@@ -36,11 +36,14 @@
 // ===== ПОРОГИ ADC K845037 (откалиброваны) =====
 // SW1=заряд(0)  SW2=огонь(379)  SW3=щит(1039)  SW4=лазер(1663)
 // SW5=резерв(2531)  SW6=кнопка джойстика (цифровой пин)
+// Пороги намеренно сдвинуты ближе к более высокой кнопке —
+// при быстрых тапах ADC шумит вверх, поэтому SW2 занимает
+// диапазон 100..699, SW3 начинается с 700
 #define JOY_NONE_MIN  2900
-#define JOY_SW5_MIN   2100
-#define JOY_SW4_MIN   1350
-#define JOY_SW3_MIN    710
-#define JOY_SW2_MIN    190
+#define JOY_SW5_MIN   2200
+#define JOY_SW4_MIN   1450
+#define JOY_SW3_MIN    700   // подняли с 710 → меньше ложных срабатываний SW3
+#define JOY_SW2_MIN    100   // подняли с 190 → SW2 только явное нажатие
 // SW1: всё что ниже JOY_SW2_MIN
 
 // ===== ИГРОВОЙ ЦИКЛ =====
@@ -129,7 +132,7 @@
 #define CHARGE_FULL_DAMAGE     2     // урон по области при полном заряде
 
 // ===== ЛАЗЕР (SW3) =====
-#define LASER_DURATION_FRAMES  50
+#define LASER_DURATION_FRAMES  15
 #define LASER_WIDTH_MAX         8
 
 // ===== ЩИТ (SW4) =====

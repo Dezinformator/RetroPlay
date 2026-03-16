@@ -788,6 +788,8 @@ static void updateStateMachine() {
         if (--stateTimer <= 0) {
             hasLaser = true; shield.ready = true;
             resetBullets();
+            // 2 секунды неуязвимости — игрок успевает осмотреться
+            playerInvTimer = 60;
             state = STATE_PLAYING;
         }
         break;

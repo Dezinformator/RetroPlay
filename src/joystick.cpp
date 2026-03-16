@@ -10,8 +10,10 @@
 //  вычитают это смещение — убирает механический дрейф.
 // ============================================================
 
-static Button currBtn   = BTN_NONE;
-static Button prevBtn   = BTN_NONE;
+static Button currBtn    = BTN_NONE;
+static Button prevBtn    = BTN_NONE;
+static Button rawBtn     = BTN_NONE;   // сырое значение без фильтра
+static int    holdFrames = 0;          // сколько кадров держится текущая кнопка
 static int    axisX     = 0;
 static int    axisY     = 0;      // ось X джойстика (для меню)
 static int    joyCenter  = 2048;  // центр оси Y (откалиброван)
@@ -44,10 +46,10 @@ void joystick_init() {
 }
 
 void joystick_read() {
-    prevBtn = currBtn;
-
-    // ── K845037: усредняем 3 замера — убираем шумовые выбросы ADC ──
-    int kVal = (analogRead(JOY_PIN) + analogRead(JOY_PIN) + analogRead(JOY_PIN)) / 3;
+    // ── K845037: 5 замеров для надёжности ──
+    int kVal = (analogRead(JOY_PIN) + analogRead(JOY_PIN) +
+                analogRead(JOY_PIN) + analogRead(JOY_PIN) +
+                analogRead(JOY_PIN)) / 5;
 
     Button kBtn = BTN_NONE;
     if      (kVal >= JOY_NONE_MIN) kBtn = BTN_NONE;
@@ -57,25 +59,42 @@ void joystick_read() {
     else if (kVal >= JOY_SW2_MIN)  kBtn = BTN_SW2;
     else                           kBtn = BTN_SW1;
 
-    // ── Кнопка джойстика (SW6): LOW = нажата ──
+    // ── Кнопка джойстика (SW6) ──
     bool joyBtn = (digitalRead(JOY_BTN_PIN) == LOW);
 
-    if      (joyBtn)           currBtn = BTN_SW6;
-    else if (kBtn != BTN_NONE) currBtn = kBtn;
-    else                       currBtn = BTN_NONE;
+    Button newRaw;
+    if      (joyBtn)           newRaw = BTN_SW6;
+    else if (kBtn != BTN_NONE) newRaw = kBtn;
+    else                       newRaw = BTN_NONE;
 
-    // ── Ось Y джойстика — движение корабля ──
+    // ── Фильтр стабильности: кнопка засчитывается только если
+    //    удерживается >= 2 кадра. Быстрые тапы всё равно работают
+    //    (регистрируются на 2-й кадр), но однокадровые шумовые
+    //    выбросы ADC между SW2 и SW3 отфильтровываются.
+    if (newRaw == rawBtn) {
+        holdFrames++;
+    } else {
+        rawBtn     = newRaw;
+        holdFrames = 0;
+    }
+
+    prevBtn = currBtn;
+    if (holdFrames >= 2 || newRaw == BTN_NONE) {
+        currBtn = newRaw;
+    }
+
+    // ── Ось Y — движение корабля ──
     int yRaw = (analogRead(JOY_Y_PIN) + analogRead(JOY_Y_PIN)) / 2;
     int yDelta = yRaw - joyCenter;
     if      (yDelta < -JOY_DEADZONE) axisX = JOY_INVERT_Y ? -1 :  1;
     else if (yDelta >  JOY_DEADZONE) axisX = JOY_INVERT_Y ?  1 : -1;
     else                              axisX = 0;
 
-    // ── Ось X джойстика — навигация в меню (вверх/вниз) ──
+    // ── Ось X — навигация в меню ──
     int xRaw = (analogRead(JOY_X_PIN) + analogRead(JOY_X_PIN)) / 2;
     int xDelta = xRaw - joyCenterX;
-    if      (xDelta < -JOY_DEADZONE) axisY = -1;  // вверх
-    else if (xDelta >  JOY_DEADZONE) axisY =  1;  // вниз
+    if      (xDelta < -JOY_DEADZONE) axisY = -1;
+    else if (xDelta >  JOY_DEADZONE) axisY =  1;
     else                              axisY =  0;
 }
 
