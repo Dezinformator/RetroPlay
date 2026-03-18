@@ -5,48 +5,50 @@
 #include "sdcard.h"
 #include "audio.h"
 #include "sirius.h"
+#include "menu.h"
 
 // ============================================================
-//  main.cpp — точка входа
-//  Здесь только инициализация и игровой цикл с фиксированным FPS.
-//  Вся логика — в sirius.cpp, вся графика — в display.cpp + sprites.cpp
+//  main.cpp — теперь запускает консольное меню
 // ============================================================
 
 static unsigned long lastFrameTime = 0;
+static bool inMenu = true;
 
 void setup() {
     Serial.begin(115200);
-    Serial.println("\n=== SIRIUS ESP32 ===");
+    Serial.println("\n=== SIRIUS ESP32 CONSOLE ===");
 
-    // Случайный сид от плавающего аналогового пина
     randomSeed(analogRead(35));
 
-    // Инициализируем все модули по порядку
-    display_init();   // сначала дисплей — показывает статус
+    display_init();
     joystick_init();
-    sdcard_init();    // SD может не быть — продолжаем без неё
+    sdcard_init();
     audio_init();
 
-    // Запускаем игру
-    game_init();
+    menu_init();                     // ← вместо game_init()
 
-    Serial.println("=== ГОТОВО К ИГРЕ ===");
+    Serial.println("=== ГОТОВО К МЕНЮ ===");
     lastFrameTime = millis();
 }
 
 void loop() {
     unsigned long now = millis();
-
-    // Фиксированный игровой цикл — TARGET_FPS кадров в секунду
     if (now - lastFrameTime >= FRAME_MS) {
         lastFrameTime = now;
 
-        joystick_read();   // обновляем состояние кнопок
-        game_update();     // шаг игровой логики
-        game_draw();       // рисуем в фреймбуфер
-        display_flush();   // отправляем фреймбуфер на дисплей
-    }
+        joystick_read();
 
-    // Небольшая уступка другим задачам FreeRTOS (watchdog и Wi-Fi стек)
+        if (inMenu) {
+            if (menu_update()) {         // true = выбрана Игра SIRIUS
+                game_init();
+                inMenu = false;
+            }
+            menu_draw();
+        } else {
+            game_update();
+            game_draw();
+        }
+        display_flush();
+    }
     yield();
 }

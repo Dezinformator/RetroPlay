@@ -3,16 +3,13 @@
 
 // ============================================================
 //  display.h — графический движок
-//  Использует TFT_eSprite как полноэкранный фреймбуфер (170x320).
-//  Всё рисуется в fb (в RAM), потом одним вызовом display_flush()
-//  отправляется на экран — без мерцания.
 // ============================================================
 
-// Глобальные объекты — доступны во всех файлах через extern
-extern TFT_eSPI tft;
-extern TFT_eSprite fb;   // фреймбуфер 170×320 (108KB в RAM)
+// Глобальные объекты — объявления (extern)
+extern TFT_eSPI   tft;
+extern TFT_eSprite fb;
 
-// ===== Цветовая палитра (RGB565) =====
+// Цветовая палитра (RGB565)
 #define COL_BLACK     0x0000
 #define COL_WHITE     0xFFFF
 #define COL_CYAN      0x07FF
@@ -28,11 +25,7 @@ extern TFT_eSprite fb;   // фреймбуфер 170×320 (108KB в RAM)
 #define COL_DARKBLUE  0x18CE
 #define COL_GOLD      0xFEA0
 
-// ===== Функции =====
 void display_init();
-
-// Скопировать фреймбуфер на физический дисплей
 void display_flush();
-
-// Установить яркость подсветки (0–255)
 void display_brightness(uint8_t val);
+int  display_get_brightness();

@@ -24,3 +24,4 @@ void audio_update();
 
 // Регулировка громкости (0-255)
 void audio_set_volume(int v);
+int  audio_get_volume();   // ← добавлено для синхронизации с меню паузы
