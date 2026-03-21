@@ -7,13 +7,22 @@
 #include "joystick.h"
 #include "sdcard.h"
 #include "audio.h"
+#include "BubbleSans.h"
 
 // ============================================================
 //  sirius.cpp — логика игры SIRIUS
-//  Скролл-шутер: враги летят сверху вниз волнами с HP.
-//  SW1/SW4 = движение  SW2 = пауза  SW3 = лазер
-//  SW5 удерживать = заряд, отпустить = импульс
+//  Версия с улучшенным геймплеем + режим Nastya (god mode)
 // ============================================================
+
+// ============================================================
+//  ТИПЫ ДВИЖЕНИЯ ВРАГОВ
+// ============================================================
+enum EnemyMove {
+    MOVE_STRAIGHT,      // только вниз, без покачивания
+    MOVE_SINUSOIDAL,    // падение с синусоидальным покачиванием
+    MOVE_DIVE,          // пике: сначала горизонтально, потом резко вниз
+    MOVE_SIDESWIPE      // заход сбоку (появляется за краем и влетает)
+};
 
 // ============================================================
 //  СТРУКТУРЫ
@@ -26,7 +35,7 @@ struct Bullet {
 
 struct Enemy {
     float  x, y;        // позиция левого верхнего угла
-    float  spawnX;      // базовый X (центр покачивания)
+    float  spawnX;      // базовый X (центр покачивания или начальный)
     float  phase;       // фаза синусоиды горизонтального движения
     float  vy;          // скорость вниз (px/кадр)
     bool   alive;
@@ -36,6 +45,10 @@ struct Enemy {
     int8_t hitFlash;    // кадров белой вспышки при попадании
     int8_t animTimer;
     int8_t animFrame;
+
+    uint8_t moveType;   // тип движения (EnemyMove)
+    float   divePhase;  // фаза для пике
+    float   targetY;    // целевая Y для пике
 };
 
 struct Explosion {
@@ -48,33 +61,36 @@ struct Star {
     uint16_t color;
 };
 
-// Заряженный снаряд — летит вверх, взрывается при попадании
 struct ChargeProjectile {
     bool  active;
-    float x, y;          // позиция центра снаряда
-    float radius;        // визуальный радиус (растёт при полёте)
-    float explodeR;      // радиус взрыва при попадании
-    int   damage;        // урон по области (1 или 2)
-    int   explodeTimer;  // > 0 = идёт анимация взрыва
+    float x, y;
+    float radius;
+    float explodeR;
+    int   damage;
+    int   explodeTimer;
     float explodeCx, explodeCy;
 };
 
-// Лазер (SW3)
 struct Laser {
     bool active;
     int  timer;
     int  x;
 };
 
+struct Shield {
+    bool active;
+    int  timer;
+    int  growTimer;
+    bool ready;
+};
+
 // ============================================================
 //  ПАТТЕРНЫ ВОЛН
-//  relX — отступ от центра волны
-//  relY — смещение по Y: 0 = передний ряд (входит первым),
-//         отрицательное = позади (входит позже)
 // ============================================================
 
 struct EnemySpawnDef {
-    int8_t type, relX, relY;
+    int8_t type;
+    int relX, relY;
 };
 
 struct WavePattern {
@@ -83,26 +99,24 @@ struct WavePattern {
 };
 
 static const WavePattern WAVE_PATTERNS[NUM_WAVE_PATTERNS] = {
-    // 0: три пчелы в ряд
     { 3, { {ETYPE_BEE,-20,0},{ETYPE_BEE,0,0},{ETYPE_BEE,20,0} } },
-    // 1: бабочка ведёт, две пчелы позади
     { 3, { {ETYPE_BUTTERFLY,0,0},{ETYPE_BEE,-16,-14},{ETYPE_BEE,16,-14} } },
-    // 2: босс-одиночка
     { 1, { {ETYPE_BOSS,0,0} } },
-    // 3: две бабочки рядом
     { 2, { {ETYPE_BUTTERFLY,-20,0},{ETYPE_BUTTERFLY,20,0} } },
-    // 4: пчёлы прикрывают босса (пчёлы впереди)
     { 3, { {ETYPE_BEE,-18,0},{ETYPE_BEE,18,0},{ETYPE_BOSS,0,-16} } },
-    // 5: босс ведёт, бабочки прикрывают сзади
     { 3, { {ETYPE_BOSS,0,0},{ETYPE_BUTTERFLY,-20,-14},{ETYPE_BUTTERFLY,20,-14} } },
-    // 6: полная волна — пчёлы спереди, бабочки в середине, босс позади
     { 6, { {ETYPE_BEE,-28,0},{ETYPE_BEE,0,0},{ETYPE_BEE,28,0},
            {ETYPE_BUTTERFLY,-16,-14},{ETYPE_BUTTERFLY,16,-14},
            {ETYPE_BOSS,0,-28} } },
-    // 7: ромб — пчёлы по углам, босс в центре-позади
     { 5, { {ETYPE_BEE,-22,0},{ETYPE_BEE,22,0},
            {ETYPE_BOSS,0,-14},
            {ETYPE_BEE,-22,-28},{ETYPE_BEE,22,-28} } },
+    { 4, { {ETYPE_BEE, -40, -10}, {ETYPE_BEE, -30, -20},
+           {ETYPE_BEE, SCR_W+30, -10}, {ETYPE_BEE, SCR_W+20, -20} } },
+    { 3, { {ETYPE_BUTTERFLY, -20, -10}, {ETYPE_BUTTERFLY, 0, -5},
+           {ETYPE_BUTTERFLY, 20, -10} } },
+    { 5, { {ETYPE_BOSS, 0, 0}, {ETYPE_BEE, -35, -15}, {ETYPE_BEE, 35, -15},
+           {ETYPE_BEE, -45, -25}, {ETYPE_BEE, 45, -25} } },
 };
 
 // ============================================================
@@ -113,58 +127,44 @@ static GameState state      = STATE_SPLASH;
 static int       stateTimer = 0;
 static int       frameCount = 0;
 
-// --- Игрок ---
 static float playerX;
 static int   playerLives;
 static bool  playerAlive;
 static int   playerInvTimer;
 
-// --- Лазер (SW3) ---
 static Laser laser;
 static bool  hasLaser;
 
-// --- Заряд (SW1 удержание) ---
 static bool              charging;
 static int               chargeTimer;
 static ChargeProjectile  chargeProj;
 
-// --- Щит (SW4) ---
-struct Shield {
-    bool active;
-    int  timer;       // SHIELD_DURATION_FRAMES → 0
-    int  growTimer;   // анимация появления: SHIELD_GROW_FRAMES → 0
-    bool ready;       // доступен для использования
-};
 static Shield shield;
 
-// --- Враги ---
 static Enemy enemies[MAX_ENEMIES];
 static int   enemiesAlive;
 static int   waveTimer;
 static int   enemyShootTimer;
 
-// --- Пули ---
 static Bullet playerBullets[MAX_P_BULLETS];
 static Bullet enemyBullets[MAX_E_BULLETS];
 
-// --- Взрывы ---
 static Explosion explosions[8];
 
-// --- Звёзды ---
 static Star stars[STAR_COUNT];
 
-// --- Прогресс ---
 static uint32_t score      = 0;
 static uint32_t hiscore    = 0;
 static int      stage      = 1;
 static int      killCount  = 0;
 static int      totalKills = 0;
 
-// --- Настройки ---
 static int  settingsVolume     = SETTINGS_VOL_DEFAULT;
 static int  settingsBrightness = SETTINGS_BL_DEFAULT;
-static int  settingsMenuItem   = 0;   // 0=громкость, 1=яркость
-static int  settingsNavTimer   = 0;   // антидребезг навигации джойстиком
+static int  settingsMenuItem   = 0;   // 0=громкость, 1=яркость, 2=Nastya Mode
+static int  settingsNavTimer   = 0;
+
+static bool nastyaMode = false;        // режим бога (неуязвимость + ускорение)
 
 // ============================================================
 //  ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
@@ -189,7 +189,6 @@ static void addScore(int pts) {
     if (score > hiscore) hiscore = score;
 }
 
-// Размеры и очки по типу врага
 static inline int eW(int t)  { return t==ETYPE_BOSS?BOSS_W:t==ETYPE_BUTTERFLY?BUTT_W:BEE_W; }
 static inline int eH(int t)  { return t==ETYPE_BOSS?BOSS_H:t==ETYPE_BUTTERFLY?BUTT_H:BEE_H; }
 static inline int ePts(int t){ return t==ETYPE_BOSS?SCORE_BOSS:t==ETYPE_BUTTERFLY?SCORE_BUTTERFLY:SCORE_BEE; }
@@ -256,19 +255,14 @@ static int shootInterval() {
 // ============================================================
 
 static void spawnWave() {
-    // Паттерны становятся сложнее с каждым стейджем
-    int maxPat = stage<=2 ? 3 : stage<=4 ? 5 : stage<=6 ? 6 : NUM_WAVE_PATTERNS;
+    int maxPat = stage<=2 ? 5 : stage<=4 ? 8 : NUM_WAVE_PATTERNS;
     const WavePattern& pat = WAVE_PATTERNS[random(maxPat)];
 
-    // Центр волны — случайный X с отступом от краёв
-    int margin = 34;
-    int centerX = margin + random(SCR_W - margin * 2);
+    int centerX = SCR_W / 2;
+    float baseVy = ENEMY_SPEED_BASE + (stage-1) * ENEMY_SPEED_STAGE;
+    if (baseVy > 5.0f) baseVy = 5.0f;
 
-    float vy = ENEMY_SPEED_BASE + (stage-1) * ENEMY_SPEED_STAGE;
-    if (vy > 3.0f) vy = 3.0f;
-
-    // Все враги волны качаются синхронно (одна начальная фаза)
-    float sharedPhase = random(628) / 100.0f; // 0..2π
+    float sharedPhase = random(628) / 100.0f;
 
     for (int e = 0; e < pat.count; e++) {
         int slot = -1;
@@ -280,16 +274,36 @@ static void spawnWave() {
         int t = d.type;
         int h = eH(t);
 
-        // relY=0 → передний ряд (самый близкий к экрану)
-        // relY<0 → выше (входит позже)
+        float spawnX = centerX + d.relX;
+        float spawnY = (float)(GAME_TOP - h) + d.relY;
+
         enemies[slot].type      = t;
         enemies[slot].hp        = eHp(t);
         enemies[slot].maxHp     = eHp(t);
-        enemies[slot].spawnX    = centerX + d.relX;
-        enemies[slot].x         = enemies[slot].spawnX - eW(t)/2.0f;
-        enemies[slot].y         = (float)(GAME_TOP - h) + d.relY;
+        enemies[slot].spawnX    = spawnX;
+        enemies[slot].x         = spawnX - eW(t)/2.0f;
+        enemies[slot].y         = spawnY;
         enemies[slot].phase     = sharedPhase;
+
+        float vy = baseVy;
+        if (t == ETYPE_BEE)      vy = baseVy * ENEMY_SPEED_BEE;
+        else if (t == ETYPE_BOSS) vy = baseVy * ENEMY_SPEED_BOSS;
         enemies[slot].vy        = vy;
+
+        uint8_t moveType = MOVE_SINUSOIDAL;
+        if (t == ETYPE_BEE) {
+            int r = random(3);
+            if (r == 0) moveType = MOVE_DIVE;
+            else if (r == 1) moveType = MOVE_SIDESWIPE;
+        } else if (t == ETYPE_BUTTERFLY) {
+            if (random(4) == 0) moveType = MOVE_STRAIGHT;
+        } else if (t == ETYPE_BOSS) {
+            moveType = MOVE_SINUSOIDAL;
+        }
+        enemies[slot].moveType   = moveType;
+        enemies[slot].divePhase  = 0.0f;
+        enemies[slot].targetY    = 0.0f;
+
         enemies[slot].alive     = true;
         enemies[slot].hitFlash  = 0;
         enemies[slot].animTimer = 0;
@@ -297,31 +311,6 @@ static void spawnWave() {
         enemiesAlive++;
     }
     waveTimer = waveInterval();
-}
-
-// ============================================================
-//  СМЕРТЬ ИГРОКА
-// ============================================================
-
-static void playerHit() {
-    // Щит активен — блокируем урон
-    if (shield.active) return;
-    if (playerInvTimer > 0) return;
-    playerLives--;
-    spawnExplosion((int)playerX + PLAYER_W/2, PLAYER_Y + PLAYER_H/2);
-    audio_play(SFX_PLAYER_HIT);
-    playerAlive = false;
-
-    if (playerLives <= 0) {
-        stateTimer = 150;
-        state = STATE_GAME_OVER;
-        audio_play(SFX_EXPLOSION);
-        if (score >= hiscore) sdcard_save_hiscore(hiscore);
-    } else {
-        stateTimer = 70;
-        state = STATE_PLAYER_DEAD;
-        audio_play(SFX_EXPLOSION);
-    }
 }
 
 // ============================================================
@@ -333,27 +322,49 @@ static void updateEnemies() {
         if (!enemies[i].alive) continue;
         Enemy& e = enemies[i];
 
-        e.y += e.vy;
-        e.phase += ENEMY_WIGGLE_SPEED;
-
-        // X = базовая позиция + синусоидальное покачивание
-        float newX = e.spawnX - eW(e.type)/2.0f + sinf(e.phase) * ENEMY_WIGGLE_AMP;
-        // Ограничиваем X в рамках экрана
-        int w = eW(e.type);
-        if (newX < 2)            newX = 2;
-        if (newX > SCR_W-w-2)    newX = SCR_W-w-2;
-        e.x = newX;
-
-        // Анимация (смена кадра каждые 12 тиков)
         if (++e.animTimer >= 12) { e.animTimer = 0; e.animFrame ^= 1; }
-
-        // Вспышка попадания
         if (e.hitFlash > 0) e.hitFlash--;
 
-        // Ушёл за нижний край — убираем без штрафа
-        if (e.y > GAME_BOT + 10) {
+        int w = eW(e.type);
+        int h = eH(e.type);
+
+        switch (e.moveType) {
+            case MOVE_STRAIGHT:
+                e.y += e.vy;
+                break;
+            case MOVE_SINUSOIDAL:
+                e.y += e.vy;
+                e.phase += ENEMY_WIGGLE_SPEED;
+                e.x = e.spawnX - w/2.0f + sinf(e.phase) * ENEMY_WIGGLE_AMP;
+                if (e.x < 2) e.x = 2;
+                if (e.x > SCR_W - w - 2) e.x = SCR_W - w - 2;
+                break;
+            case MOVE_DIVE:
+                if (e.y < GAME_TOP + 40) {
+                    e.x += 1.0f;
+                    if (e.x > SCR_W - w) e.x = SCR_W - w;
+                    e.y += e.vy * 0.2f;
+                } else {
+                    e.vy *= 1.02f;
+                    if (e.vy > 3.5f) e.vy = 3.5f;
+                    e.y += e.vy;
+                }
+                break;
+            case MOVE_SIDESWIPE:
+                if (e.x < 0 || e.x > SCR_W - w) {
+                    float targetX = (SCR_W - w) / 2.0f;
+                    if (e.x < targetX) e.x += 2.0f;
+                    else e.x -= 2.0f;
+                } else {
+                    e.y += e.vy;
+                }
+                break;
+        }
+
+        if (e.y > GAME_BOT) {
             e.alive = false;
             enemiesAlive--;
+            continue;
         }
     }
 }
@@ -365,9 +376,8 @@ static void updateEnemies() {
 static void updateEnemyShooting() {
     if (--enemyShootTimer > 0 || enemiesAlive == 0) return;
 
-    // Стреляют только враги, уже вошедшие в игровую зону
-    int  cands[MAX_ENEMIES];
-    int  cnt = 0;
+    int cands[MAX_ENEMIES];
+    int cnt = 0;
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (!enemies[i].alive) continue;
         if (enemies[i].y > GAME_TOP - 5 && enemies[i].y < GAME_BOT - 20)
@@ -389,7 +399,7 @@ static void updateEnemyShooting() {
 }
 
 // ============================================================
-//  ЛАЗЕР (SW3)
+//  ЛАЗЕР
 // ============================================================
 
 static void updateLaser() {
@@ -405,7 +415,6 @@ static void updateLaser() {
         if (!enemies[i].alive) continue;
         if ((int)enemies[i].x + eW(enemies[i].type) < lx1) continue;
         if ((int)enemies[i].x > lx2) continue;
-        // Лазер: 1 урон за кадр, только если нет активной вспышки
         if (enemies[i].hitFlash == 0) {
             enemies[i].hp--;
             enemies[i].hitFlash = 5;
@@ -419,7 +428,6 @@ static void updateLaser() {
             }
         }
     }
-    // Сносим пули врагов в полосе лазера
     for (int b = 0; b < MAX_E_BULLETS; b++) {
         if (enemyBullets[b].active &&
             (int)enemyBullets[b].x >= lx1 &&
@@ -429,7 +437,7 @@ static void updateLaser() {
 }
 
 // ============================================================
-//  ЩИТ (SW4) — 5 секунд неуязвимости
+//  ЩИТ
 // ============================================================
 
 static void updateShield() {
@@ -442,7 +450,7 @@ static void updateShield() {
 }
 
 // ============================================================
-//  ЗАРЯД (SW1 удержание) — заряженный снаряд
+//  ЗАРЯД
 // ============================================================
 
 static void updateCharge() {
@@ -454,7 +462,6 @@ static void updateCharge() {
     } else {
         if (charging) {
             if (chargeTimer < CHARGE_TAP_FRAMES) {
-                // Тап = обычная пуля
                 for (int b = 0; b < MAX_P_BULLETS; b++) {
                     if (!playerBullets[b].active) {
                         playerBullets[b].x      = playerX + PLAYER_W / 2.0f - 1;
@@ -466,7 +473,6 @@ static void updateCharge() {
                     }
                 }
             } else {
-                // Удержание = заряженный снаряд
                 float ratio    = (float)chargeTimer / CHARGE_MAX_FRAMES;
                 if (ratio > 1.0f) ratio = 1.0f;
                 chargeProj.active      = true;
@@ -490,18 +496,19 @@ static void updateCharge() {
 static void updatePlayer() {
     if (!playerAlive) return;
 
-    // Движение — аналоговый джойстик (ось X)
+    float speedMult = nastyaMode ? 1.5f : 1.0f;
+    float currentSpeed = PLAYER_SPEED * speedMult;
+
     int ax = joystick_axis_x();
     if (ax < 0) {
-        playerX -= PLAYER_SPEED;
+        playerX -= currentSpeed;
         if (playerX < 0) playerX = 0;
     }
     if (ax > 0) {
-        playerX += PLAYER_SPEED;
+        playerX += currentSpeed;
         if (playerX > SCR_W - PLAYER_W) playerX = SCR_W - PLAYER_W;
     }
 
-    // SW2 = обычный огонь
     if (joystick_just_pressed(BTN_SW2)) {
         for (int b = 0; b < MAX_P_BULLETS; b++) {
             if (!playerBullets[b].active) {
@@ -515,7 +522,6 @@ static void updatePlayer() {
         }
     }
 
-    // SW3 = щит
     if (joystick_just_pressed(BTN_SW3) && shield.ready && !shield.active) {
         shield.active    = true;
         shield.timer     = SHIELD_DURATION_FRAMES;
@@ -524,7 +530,6 @@ static void updatePlayer() {
         audio_play(SFX_EXTRA_LIFE);
     }
 
-    // SW4 = лазер
     if (joystick_just_pressed(BTN_SW4) && hasLaser && !laser.active) {
         hasLaser = false; laser.active = true;
         laser.timer = LASER_DURATION_FRAMES;
@@ -532,14 +537,16 @@ static void updatePlayer() {
         audio_play(SFX_BOMB);
     }
 
-    // SW1 = заряд (удержание)
     updateCharge();
     updateShield();
 
     if (playerInvTimer > 0) playerInvTimer--;
 }
 
-// Взрыв заряженного снаряда — урон по области
+// ============================================================
+//  ЗАРЯЖЕННЫЙ СНАРЯД
+// ============================================================
+
 static void triggerChargeExplosion() {
     float cx = chargeProj.explodeCx;
     float cy = chargeProj.explodeCy;
@@ -561,7 +568,6 @@ static void triggerChargeExplosion() {
             }
         }
     }
-    // Сносим пули врагов в радиусе взрыва
     for (int b = 0; b < MAX_E_BULLETS; b++) {
         if (!enemyBullets[b].active) continue;
         float dx = enemyBullets[b].x - cx, dy = enemyBullets[b].y - cy;
@@ -573,33 +579,28 @@ static void triggerChargeExplosion() {
 static void updateChargeProjectile() {
     if (!chargeProj.active) return;
 
-    // Анимация взрыва после попадания
     if (chargeProj.explodeTimer > 0) {
         chargeProj.explodeTimer--;
         if (chargeProj.explodeTimer == 0) chargeProj.active = false;
         return;
     }
 
-    // Снаряд летит вверх
     chargeProj.y -= CHARGE_PROJ_SPEED;
 
-    // Проверяем попадание по врагам
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (!enemies[i].alive) continue;
         float dx = (enemies[i].x + eW(enemies[i].type)/2.0f) - chargeProj.x;
         float dy = (enemies[i].y + eH(enemies[i].type)/2.0f) - chargeProj.y;
         if (sqrtf(dx*dx + dy*dy) <= chargeProj.radius + 4) {
-            // Попали — взрываемся
             chargeProj.explodeCx    = chargeProj.x;
             chargeProj.explodeCy    = chargeProj.y;
-            chargeProj.explodeTimer = 12;  // кадров анимации взрыва
+            chargeProj.explodeTimer = 12;
             triggerChargeExplosion();
             spawnExplosion((int)chargeProj.x, (int)chargeProj.y);
             return;
         }
     }
 
-    // Улетел за верхний край экрана
     if (chargeProj.y < GAME_TOP - chargeProj.radius) {
         chargeProj.active = false;
     }
@@ -626,8 +627,28 @@ static void updateBullets() {
 //  СТОЛКНОВЕНИЯ
 // ============================================================
 
+static void playerHit() {
+    if (nastyaMode) return;                // режим бога — нет урона
+    if (shield.active) return;
+    if (playerInvTimer > 0) return;
+    playerLives--;
+    spawnExplosion((int)playerX + PLAYER_W/2, PLAYER_Y + PLAYER_H/2);
+    audio_play(SFX_PLAYER_HIT);
+    playerAlive = false;
+
+    if (playerLives <= 0) {
+        stateTimer = 150;
+        state = STATE_GAME_OVER;
+        audio_play(SFX_EXPLOSION);
+        if (score >= hiscore) sdcard_save_hiscore(hiscore);
+    } else {
+        stateTimer = 70;
+        state = STATE_PLAYER_DEAD;
+        audio_play(SFX_EXPLOSION);
+    }
+}
+
 static void checkCollisions() {
-    // Пули игрока → враги
     for (int b = 0; b < MAX_P_BULLETS; b++) {
         if (!playerBullets[b].active) continue;
         for (int i = 0; i < MAX_ENEMIES; i++) {
@@ -652,7 +673,6 @@ static void checkCollisions() {
 
     if (!playerAlive) return;
 
-    // Пули врагов → игрок
     for (int b = 0; b < MAX_E_BULLETS; b++) {
         if (!enemyBullets[b].active) continue;
         if (rectHit(enemyBullets[b].x, enemyBullets[b].y, 2, 6,
@@ -662,7 +682,6 @@ static void checkCollisions() {
         }
     }
 
-    // Враг таранит игрока
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (!enemies[i].alive) continue;
         if (rectHit(enemies[i].x, enemies[i].y,
@@ -682,10 +701,10 @@ static void checkCollisions() {
 // ============================================================
 
 static void checkStageProgress() {
-    if (killCount >= KILLS_PER_STAGE && stage < MAX_STAGE) {
+    if (killCount >= KILLS_PER_STAGE) {    // убрали ограничение по MAX_STAGE
         stage++;
         killCount = 0;
-        stateTimer = 65;         // ~2 сек показа "STAGE UP"
+        stateTimer = 65;
         state = STATE_STAGE_CLEAR;
         addScore(stage * 100);
         audio_play(SFX_STAGE_CLEAR);
@@ -726,8 +745,6 @@ static void updateStateMachine() {
 
     case STATE_PLAYING:
         if (joystick_just_pressed(BTN_SW6)) { state = STATE_PAUSED; break; }
-        // BTN_SW5 — резерв, ждёт назначения
-        // if (joystick_just_pressed(BTN_SW5)) { ... }
         updateEnemies();
         updateEnemyShooting();
         updatePlayer();
@@ -742,28 +759,30 @@ static void updateStateMachine() {
     case STATE_PAUSED:
         if (joystick_just_pressed(BTN_SW6)) { state = STATE_PLAYING; break; }
 
-        // Навигация по пунктам меню (ось X джойстика, с антидребезгом)
         if (settingsNavTimer > 0) settingsNavTimer--;
         if (settingsNavTimer == 0) {
             int nav = joystick_axis_y();
             if (nav != 0) {
-                settingsMenuItem = (settingsMenuItem + nav + 2) % 2;
-                settingsNavTimer = 8;  // задержка перед следующим переключением
+                settingsMenuItem = (settingsMenuItem + nav + 3) % 3;   // теперь 3 пункта
+                settingsNavTimer = 8;
             }
 
-            // Изменение значения — ось Y (движение)
             int ax = joystick_axis_x();
             if (ax != 0) {
                 if (settingsMenuItem == 0) {
-                    // Громкость
                     settingsVolume += ax * SETTINGS_STEP;
                     settingsVolume  = constrain(settingsVolume, 0, 255);
                     audio_set_volume(settingsVolume);
-                } else {
-                    // Яркость
+                } else if (settingsMenuItem == 1) {
                     settingsBrightness += ax * SETTINGS_STEP;
                     settingsBrightness  = constrain(settingsBrightness, 16, 255);
                     analogWrite(PIN_BL, settingsBrightness);
+                } else if (settingsMenuItem == 2) {
+                    // Переключение Nastya Mode при любом движении вбок
+                    if (ax != 0) {
+                        nastyaMode = !nastyaMode;
+                        settingsNavTimer = 12;  // небольшая задержка, чтобы не переключалось много раз
+                    }
                 }
                 settingsNavTimer = 6;
             }
@@ -788,7 +807,6 @@ static void updateStateMachine() {
         if (--stateTimer <= 0) {
             hasLaser = true; shield.ready = true;
             resetBullets();
-            // 2 секунды неуязвимости — игрок успевает осмотреться
             playerInvTimer = 60;
             state = STATE_PLAYING;
         }
@@ -818,14 +836,12 @@ static void drawEnemies() {
         int w  = eW(enemies[i].type);
         int h  = eH(enemies[i].type);
 
-        // Рисуем спрайт
         switch (enemies[i].type) {
             case ETYPE_BOSS:      spr_boss(ex, ey, enemies[i].animFrame);      break;
             case ETYPE_BUTTERFLY: spr_butterfly(ex, ey, enemies[i].animFrame); break;
             case ETYPE_BEE:       spr_bee(ex, ey, enemies[i].animFrame);       break;
         }
 
-        // Индикатор HP — маленькие точки под врагом (только если HP > 1)
         if (enemies[i].maxHp > 1) {
             int dotX = ex + (w - enemies[i].maxHp * 4) / 2;
             int dotY = ey + h + 2;
@@ -852,38 +868,25 @@ static void drawExplosions() {
             spr_explosion(explosions[i].x, explosions[i].y, explosions[i].frame);
 }
 
-// Светящийся шар на носу корабля при заряде SW1
 static void drawChargeBuildup() {
     if (!charging || chargeTimer <= 0) return;
     float ratio = (float)chargeTimer / CHARGE_MAX_FRAMES;
     if (ratio > 1.0f) ratio = 1.0f;
-
-    // Нос корабля — верхний центр спрайта
     int nosX = (int)playerX + PLAYER_W / 2;
     int nosY = PLAYER_Y + 2;
-
-    // Радиус шара растёт от 1 до 6 по мере заряда
     int r = (int)(1.0f + ratio * 5.0f);
-
-    // Пульсация на полном заряде
     bool fullCharge = (ratio >= 1.0f);
     if (fullCharge && (frameCount / 2) % 2 == 0) r += 1;
-
-    // Три слоя — внешнее свечение, середина, яркое ядро
-    if (r >= 3) fb.fillCircle(nosX, nosY, r + 2, PAL_PLAYER[3]); // тёмный ореол
-    fb.fillCircle(nosX, nosY, r + 1, PAL_PLAYER[5]);              // синее свечение
-    fb.fillCircle(nosX, nosY, r,     PAL_PLAYER[7]);              // светлая середина
-    if (r >= 2) fb.fillCircle(nosX, nosY, r - 1, PAL_PLAYER[8]); // белое ядро
+    if (r >= 3) fb.fillCircle(nosX, nosY, r + 2, PAL_PLAYER[3]);
+    fb.fillCircle(nosX, nosY, r + 1, PAL_PLAYER[5]);
+    fb.fillCircle(nosX, nosY, r,     PAL_PLAYER[7]);
+    if (r >= 2) fb.fillCircle(nosX, nosY, r - 1, PAL_PLAYER[8]);
 }
 
-// Щит — энергетическая сфера вокруг корабля
 static void drawShield() {
     if (!shield.active) return;
-
     int cx = (int)playerX + PLAYER_W / 2;
     int cy = PLAYER_Y + PLAYER_H / 2;
-
-    // Анимация роста при появлении
     int r;
     if (shield.growTimer > 0) {
         float growRatio = 1.0f - (float)shield.growTimer / SHIELD_GROW_FRAMES;
@@ -892,17 +895,12 @@ static void drawShield() {
         r = SHIELD_RADIUS;
     }
     if (r < 2) r = 2;
-
-    // Последние 1.5 сек — мигает, предупреждая об истечении
     bool lowTime = shield.timer < 45;
     if (lowTime && (frameCount / 4) % 2 == 0) return;
-
-    // Три слоя — эффект голубого свечения
-    fb.drawCircle(cx, cy, r + 3, PAL_PLAYER[2]);   // тёмный внешний ореол
-    fb.drawCircle(cx, cy, r + 2, PAL_PLAYER[3]);   // синий
-    fb.drawCircle(cx, cy, r + 1, PAL_PLAYER[5]);   // серо-синий
-    fb.drawCircle(cx, cy, r,     PAL_PLAYER[7]);   // основной светлый контур
-    // Энергетические блики — 8 точек по окружности
+    fb.drawCircle(cx, cy, r + 3, PAL_PLAYER[2]);
+    fb.drawCircle(cx, cy, r + 2, PAL_PLAYER[3]);
+    fb.drawCircle(cx, cy, r + 1, PAL_PLAYER[5]);
+    fb.drawCircle(cx, cy, r,     PAL_PLAYER[7]);
     for (int a = 0; a < 360; a += 45) {
         float rad = a * 3.14159f / 180.0f;
         int bx = cx + (int)(r * cosf(rad));
@@ -911,27 +909,22 @@ static void drawShield() {
     }
 }
 
-// Летящий заряженный снаряд (шар энергии)
 static void drawChargeProjectile() {
     if (!chargeProj.active) return;
     int cx = (int)chargeProj.x;
     int cy = (int)chargeProj.y;
     int r  = (int)chargeProj.radius;
-
     if (chargeProj.explodeTimer > 0) {
-        // Анимация взрыва — расширяющееся кольцо
         int er = (int)(chargeProj.explodeR * (1.0f - chargeProj.explodeTimer / 12.0f));
         fb.drawCircle(cx, cy, er + 3, PAL_PLAYER[3]);
         fb.drawCircle(cx, cy, er + 1, PAL_PLAYER[5]);
         fb.drawCircle(cx, cy, er,     PAL_PLAYER[6]);
         if (er > 3) fb.drawCircle(cx, cy, er - 2, PAL_PLAYER[8]);
     } else {
-        // Летящий шар: внешнее свечение → яркое ядро
         fb.drawCircle(cx, cy, r + 2, PAL_PLAYER[3]);
         fb.drawCircle(cx, cy, r + 1, PAL_PLAYER[5]);
         fb.fillCircle(cx, cy, r,     PAL_PLAYER[6]);
         fb.fillCircle(cx, cy, r - 2, PAL_PLAYER[8]);
-        // Хвост — несколько точек позади снаряда
         for (int t = 1; t <= 4; t++) {
             uint16_t tailCol = (t <= 2) ? PAL_PLAYER[6] : PAL_PLAYER[5];
             fb.drawPixel(cx,   cy + t * 3, tailCol);
@@ -940,7 +933,6 @@ static void drawChargeProjectile() {
     }
 }
 
-// Лазерный луч
 static void drawLaser() {
     if (!laser.active) return;
     int elapsed = LASER_DURATION_FRAMES - laser.timer;
@@ -962,7 +954,6 @@ static void drawLaser() {
 }
 
 static void drawHUD() {
-    // ── Верхний HUD ──
     fb.fillRect(0, 0, SCR_W, HUD_TOP_H, COL_BLACK);
     fb.drawFastHLine(0, HUD_TOP_H-1, SCR_W, COL_DKGRAY);
     fb.setTextColor(COL_WHITE, COL_BLACK); fb.setTextSize(1);
@@ -972,36 +963,27 @@ static void drawHUD() {
     fb.setTextColor(COL_CYAN, COL_BLACK);
     fb.setCursor(SCR_W-14, 5); fb.printf("S%d", stage);
 
-    // ── Нижний HUD ──
     fb.fillRect(0, GAME_BOT, SCR_W, HUD_BOT_H, COL_BLACK);
     fb.drawFastHLine(0, GAME_BOT, SCR_W, COL_DKGRAY);
 
-    // Жизни — крайний левый (3 иконки × 11px = 33px)
     for (int i = 0; i < playerLives; i++)
         spr_life_icon(4 + i*11, GAME_BOT+6);
 
-    // ── Индикатор лазера — правый блок ──
-    // Текст "LZR" всегда виден, иконка (луч) — только когда готов
     int lzrX = 105;
     int hudY  = GAME_BOT + 5;
 
-    // Иконка лазера: вертикальный луч 2×7px + кружок наверху
     if (hasLaser && !laser.active) {
         fb.fillRect(lzrX, hudY, 2, 7, PAL_PLAYER[6]);
         fb.fillRect(lzrX, hudY, 2, 2, PAL_PLAYER[8]);
         fb.drawPixel(lzrX,   hudY+7, PAL_PLAYER[4]);
         fb.drawPixel(lzrX+1, hudY+7, PAL_PLAYER[4]);
     } else if (laser.active && (frameCount/3)%2==0) {
-        // Мигает пока активен
         fb.fillRect(lzrX, hudY, 2, 9, PAL_PLAYER[8]);
     }
     fb.setTextColor(hasLaser ? PAL_PLAYER[6] : COL_DKGRAY, COL_BLACK);
     fb.setCursor(lzrX + 5, hudY); fb.print("LZR");
 
-    // ── Индикатор щита — правее ──
     int sldX = 138;
-
-    // Иконка щита: маленький круг 5px
     if (shield.active) {
         bool lowTime = shield.timer < 45;
         uint16_t shC = lowTime ? ((frameCount/4)%2==0 ? PAL_PLAYER[7] : COL_DKGRAY)
@@ -1018,7 +1000,6 @@ static void drawHUD() {
     fb.setTextColor(sldTextC, COL_BLACK);
     fb.setCursor(sldX + 7, hudY); fb.print("SLD");
 
-    // ── Полоска заряда — по центру ──
     if (charging && chargeTimer > 0) {
         float ratio = (float)chargeTimer / CHARGE_MAX_FRAMES;
         if (ratio > 1.0f) ratio = 1.0f;
@@ -1036,35 +1017,50 @@ static void drawHUD() {
 static void drawSplash() {
     fb.fillSprite(COL_BLACK);
     drawStars();
-    fb.setTextSize(3); fb.setTextColor(COL_YELLOW, COL_BLACK);
-    fb.setCursor(18, 55); fb.print("SIRIUS");
-    fb.setTextSize(1); fb.setTextColor(PAL_PLAYER[6], COL_BLACK);
-    fb.setCursor(22, 100); fb.print("-- FOR ESP32 --");
+
+    fb.loadFont(BubbleSans);
+    fb.setTextDatum(TL_DATUM);
+
+    fb.setTextColor(COL_YELLOW, COL_BLACK);
+    fb.drawString("СИРИУС", 18, 55);
+
+    fb.setTextColor(PAL_PLAYER[6], COL_BLACK);
+    fb.drawString("– ДЛЯ ESP32 –", 30, 100);
+
     fb.setTextColor(COL_WHITE, COL_BLACK);
-    fb.setCursor(20, 125); fb.printf("HI-SCORE %06lu", hiscore);
+    char buf[64];
+    sprintf(buf, "РЕКОРД   %06lu", hiscore);
+    fb.drawString(buf, 20, 125);
+
     fb.setTextColor(COL_LTGRAY, COL_BLACK);
-    fb.setCursor(5, 148); fb.print("JOY  -- MOVE");
-    fb.setCursor(5, 162); fb.print("SW6  -- START/PAUSE");
-    fb.setCursor(5, 176); fb.print("SW2  -- FIRE");
-    fb.setCursor(5, 190); fb.print("SW1  -- CHARGE SHOT");
-    fb.setTextColor(PAL_PLAYER[5], COL_BLACK);
-    fb.setCursor(5, 204); fb.print("HOLD SW1 = 2x POWER");
-    fb.setTextColor(COL_LTGRAY, COL_BLACK);
-    fb.setCursor(5, 218); fb.print("SW3  -- SHIELD (5s)");
-    fb.setCursor(5, 232); fb.print("SW4  -- LASER");
-    if ((frameCount/15)%2==0) {
-        fb.setTextColor(COL_GREEN, COL_BLACK);
-        fb.setCursor(20, 252); fb.print("PRESS SW5 TO START");
+    fb.drawString("СТИК – ДВИЖЕНИЕ", 5, 148);
+    fb.drawString("SW6 – СТАРТ/ПАУЗА", 5, 162);
+    fb.drawString("SW2 – ОГОНЬ", 5, 176);
+    fb.drawString("SW1 – ЗАРЯД (УДЕРЖИВАЙ)", 5, 190);
+    fb.drawString("SW3 – ЩИТ (5с)", 5, 204);
+    fb.drawString("SW4 – ЛАЗЕР", 5, 218);
+
+    if ((frameCount / 15) % 2 == 0) {
+        fb.setTextColor(COL_YELLOW, COL_BLACK);
+        fb.drawString("НАЖМИ SW5 ДЛЯ СТАРТА", 10, 252);
     }
-    // Таблица врагов с HP
+
     fb.setTextColor(COL_LTGRAY, COL_BLACK);
-    fb.setCursor(5, 270); fb.print("ENEMIES:");
+    fb.drawString("ВРАГИ:", 5, 270);
+
     spr_bee(5, 282, 0);
-    fb.setCursor(32, 283); fb.printf("BEE    HP:%d  %dpts", HP_BEE, SCORE_BEE);
+    sprintf(buf, "СТИНГЕР: ХП %d  %d pts", HP_BEE, SCORE_BEE);
+    fb.drawString(buf, 40, 283);
+
     spr_butterfly(5, 296, 0);
-    fb.setCursor(36, 297); fb.printf("MED    HP:%d  %dpts", HP_BUTTERFLY, SCORE_BUTTERFLY);
-    spr_boss(5, 310, 0);
-    fb.setCursor(44, 313); fb.printf("BOSS HP:%d %dpts", HP_BOSS, SCORE_BOSS);
+    sprintf(buf, "КРЭШЕР: ХП %d  %d pts", HP_BUTTERFLY, SCORE_BUTTERFLY);
+    fb.drawString(buf, 40, 297);
+
+    spr_boss(5, 305, 0);
+    sprintf(buf, "ХЕЙВИ: ХП %d %d pts", HP_BOSS, SCORE_BOSS);
+    fb.drawString(buf, 40, 310);
+
+    fb.unloadFont();
 }
 
 static void drawGameOver() {
@@ -1098,21 +1094,20 @@ static void drawStageClear() {
 }
 
 static void drawPause() {
-    // Затемняем фон через решётку
     for (int y = GAME_TOP; y < GAME_BOT; y += 2)
         fb.drawFastHLine(0, y, SCR_W, COL_BLACK);
 
-    // Рамка меню
     fb.drawRect(10, 95, SCR_W-20, 130, PAL_PLAYER[5]);
     fb.fillRect(11, 96, SCR_W-22, 128, COL_NAVY);
 
-    // Заголовок
     fb.setTextSize(2); fb.setTextColor(COL_YELLOW, COL_NAVY);
     fb.setCursor(45, 104); fb.print("PAUSE");
     fb.drawFastHLine(12, 123, SCR_W-24, PAL_PLAYER[3]);
 
-    // ── Громкость ──
     bool selVol = (settingsMenuItem == 0);
+    bool selBl  = (settingsMenuItem == 1);
+    bool selNst = (settingsMenuItem == 2);
+
     fb.setTextSize(1);
     fb.setTextColor(selVol ? COL_WHITE : COL_LTGRAY, COL_NAVY);
     fb.setCursor(18, 132);
@@ -1125,8 +1120,6 @@ static void drawPause() {
 
     fb.drawFastHLine(12, 158, SCR_W-24, PAL_PLAYER[2]);
 
-    // ── Яркость ──
-    bool selBl = (settingsMenuItem == 1);
     fb.setTextColor(selBl ? COL_WHITE : COL_LTGRAY, COL_NAVY);
     fb.setCursor(18, 166);
     fb.print(selBl ? "> BRIGHTNESS" : "  BRIGHTNESS");
@@ -1136,10 +1129,19 @@ static void drawPause() {
     fb.setTextColor(PAL_PLAYER[6], COL_NAVY);
     fb.setCursor(104, 176); fb.printf("%3d%%", settingsBrightness * 100 / 255);
 
-    // Подсказка
+    fb.drawFastHLine(12, 192, SCR_W-24, PAL_PLAYER[2]);
+
+    // Третий пункт – Nastya Mode
+    fb.setTextColor(selNst ? COL_WHITE : COL_LTGRAY, COL_NAVY);
+    fb.setCursor(18, 200);
+    fb.print(selNst ? "> NASTYA MODE" : "  NASTYA MODE");
+    fb.setTextColor(PAL_PLAYER[6], COL_NAVY);
+    fb.setCursor(110, 200);
+    fb.print(nastyaMode ? "ON " : "OFF");
+
     fb.setTextColor(COL_DKGRAY, COL_NAVY);
-    fb.setCursor(14, 200); fb.print("Y=select  X=change");
-    fb.setCursor(22, 212); fb.print("SW5 = resume");
+    fb.setCursor(14, 220); fb.print("Y=select  X=change");
+    fb.setCursor(22, 232); fb.print("SW5 = resume");
 }
 
 // ============================================================
@@ -1150,6 +1152,7 @@ void game_init() {
     hiscore = sdcard_load_hiscore();
     score = 0; stage = 1; killCount = 0; totalKills = 0;
     playerLives = PLAYER_LIVES; frameCount = 0;
+    nastyaMode = false;                    // по умолчанию выключен
     initStars(); initPlayer(); clearEnemies(); resetBullets();
     waveTimer = 60; enemyShootTimer = ENEMY_SHOOT_BASE;
     state = STATE_SPLASH; stateTimer = 0;
@@ -1158,7 +1161,6 @@ void game_init() {
 
 void game_update() {
     frameCount++;
-    // Звёзды скроллятся всегда (даже на паузе — красиво)
     for (int i = 0; i < STAR_COUNT; i++) {
         stars[i].y += stars[i].speed;
         if (stars[i].y >= GAME_BOT) {

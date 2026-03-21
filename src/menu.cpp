@@ -43,10 +43,10 @@ bool menu_update() {
     int axisNav = joystick_axis_y();
     int axisAdj = joystick_axis_x();
 
-    if (currentState == SETTINGS_MENU) {
-        axisNav = -axisNav;
-        axisAdj = -axisAdj;
-    }
+    // if (currentState == SETTINGS_MENU) {
+    //     axisNav = -axisNav;
+    //     axisAdj = -axisAdj;
+    // }
 
     static unsigned long lastNav = 0;
     if (millis() - lastNav > 200 && axisNav != 0) {

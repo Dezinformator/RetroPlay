@@ -73,17 +73,17 @@
 #define SCORE_BOSS       150
 
 // ===== ВРАГИ — РАЗМЕРЫ СПРАЙТОВ =====
-#define BOSS_W      36
-#define BOSS_H      28
-#define BUTT_W      28
-#define BUTT_H      24
-#define BEE_W       24
-#define BEE_H       20
+#define BOSS_W      42
+#define BOSS_H      56
+#define BUTT_W      48
+#define BUTT_H      62
+#define BEE_W       35
+#define BEE_H       49
 
 // ===== ВРАГИ — ДВИЖЕНИЕ (скролл-шутер: сверху вниз) =====
-#define MAX_ENEMIES          10     // максимум врагов на экране
+#define MAX_ENEMIES          7     // максимум врагов на экране
 #define MAX_WAVE_SIZE         7     // максимум врагов в одной волне
-#define NUM_WAVE_PATTERNS     8     // количество паттернов
+#define NUM_WAVE_PATTERNS     11     // количество паттернов
 #define ENEMY_SPEED_BASE      0.8f  // базовая скорость вниз (px/кадр)
 #define ENEMY_SPEED_STAGE     0.12f // прирост скорости за стейдж
 #define ENEMY_WIGGLE_AMP      10.0f // амплитуда горизонтального покачивания
@@ -101,18 +101,22 @@
 #define ENEMY_SHOOT_STAGE   8
 #define ENEMY_SHOOT_MIN    25
 
+// ===== СКОРОСТЬ ВРАГОВ =====
+#define ENEMY_SPEED_BEE        1.8f   // быстрее
+#define ENEMY_SPEED_BUTTERFLY  1.0f   // базовая
+#define ENEMY_SPEED_BOSS       0.6f   // медленнее
 // ===== ИГРОК =====
-#define PLAYER_W        32
-#define PLAYER_H        24
+#define PLAYER_W        48
+#define PLAYER_H        36
 #define PLAYER_SPEED     3
 #define PLAYER_LIVES     3
 #define PLAYER_Y        (GAME_BOT - PLAYER_H - 4)
 #define PLAYER_INV_FRAMES  90     // кадров неуязвимости после смерти
 
 // ===== ПУЛИ =====
-#define MAX_P_BULLETS    3
-#define MAX_E_BULLETS    6
-#define P_BULLET_SPEED   7
+#define MAX_P_BULLETS    5
+#define MAX_E_BULLETS    5
+#define P_BULLET_SPEED   8
 #define E_BULLET_SPEED   3
 
 // ===== ЗАРЯД — CHARGE SHOT (SW5) =====
@@ -128,8 +132,8 @@
 #define CHARGE_PROJ_SPEED      6     // скорость снаряда (px/кадр)
 #define CHARGE_EXPLODE_MIN_R  12     // радиус взрыва при минимальном заряде
 #define CHARGE_EXPLODE_MAX_R  24     // радиус взрыва при полном заряде (2x)
-#define CHARGE_BASE_DAMAGE     1     // урон по области при малом заряде
-#define CHARGE_FULL_DAMAGE     2     // урон по области при полном заряде
+#define CHARGE_BASE_DAMAGE     2     // урон по области при малом заряде
+#define CHARGE_FULL_DAMAGE     3     // урон по области при полном заряде
 
 // ===== ЛАЗЕР (SW3) =====
 #define LASER_DURATION_FRAMES  15
@@ -149,9 +153,9 @@
 #define STAR_COUNT      60
 
 // ===== НАСТРОЙКИ (меню паузы) =====
-#define SETTINGS_VOL_DEFAULT    180   // громкость 0-255
+#define SETTINGS_VOL_DEFAULT    100   // громкость 0-255
 #define SETTINGS_BL_DEFAULT     220   // яркость подсветки 0-255
-#define SETTINGS_STEP            16   // шаг регулировки
+#define SETTINGS_STEP            10   // шаг регулировки
 
 // ===== SD КАРТА =====
 #define HISCORE_PATH    "/hiscore.dat"

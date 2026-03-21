@@ -112,5 +112,5 @@ int joystick_axis_x() {
 
 // Ось X джойстика → навигация в меню: -1=вверх, 0=центр, 1=вниз
 int joystick_axis_y() {
-    return axisY;
+    return -axisY;
 }
