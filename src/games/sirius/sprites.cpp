@@ -2,95 +2,126 @@
 #include "config.h"
 
 // ============================================================
-//  sprites.cpp — отрисовка спрайтов в фреймбуфер fb
+//  sprites.cpp — отрисовка спрайтов
 //
-//  Анимация выхлопа: ореол чуть светлее вокруг сопел,
-//  рисуется ПОВЕРХ спрайта через drawExhaustGlow().
-//  Никаких сдвигов индексов — весь спрайт стабилен.
+//  Анимация выхлопа:
+//    Рисуем затемняющий крестообразный ореол (полупрозрачный
+//    чёрный, 5-9 пикселей) ПОВЕРХ спрайта над соплами.
+//    Это даёт эффект пульсирующего "провала" — как будто
+//    в этом месте что-то горит/светится внутрь.
+//    Ореол мигает: чётные кадры = тёмнее, нечётные = чуть светлее.
+//
+//  Корабль игрока:
+//    PLAYER_Y = GAME_BOT - PLAYER_H - 2
+//    Гарантирует что весь спрайт (48x56) видим.
 // ============================================================
 
-// ===== ОРЕОЛ ВЫХЛОПА =====
-// Рисует светлый полупрозрачный круг вокруг центра сопла.
-// glowColor — светлый цвет (на 1-2 шага ярче самого выхлопа).
-// radius — радиус ореола в пикселях (обычно 2-4).
-// Используем fillCircle с чуть осветлённым цветом.
-static inline void drawExhaustGlow(int16_t cx, int16_t cy,
-                                    uint8_t radius, uint16_t glowColor) {
-    // Рисуем крестообразный мягкий ореол (без fillCircle чтобы не перебить спрайт)
-    // Центр + соседние пиксели = мягкое свечение
-    fb.drawPixel(cx,   cy,   glowColor);
-    fb.drawPixel(cx-1, cy,   glowColor);
-    fb.drawPixel(cx+1, cy,   glowColor);
-    fb.drawPixel(cx,   cy-1, glowColor);
-    fb.drawPixel(cx,   cy+1, glowColor);
+// ============================================================
+//  Затемнение выхлопа
+//  cx, cy — центр сопла на экране
+//  radius  — радиус ореола (2-4)
+//  dark    — цвет затемнения (обычно 0x0000 или 0x0841)
+// ============================================================
+static inline void drawExhaustDim(int16_t cx, int16_t cy,
+                                   uint8_t radius, uint16_t dark) {
+    fb.drawPixel(cx,   cy,   dark);
+    fb.drawPixel(cx-1, cy,   dark);
+    fb.drawPixel(cx+1, cy,   dark);
+    fb.drawPixel(cx,   cy-1, dark);
+    fb.drawPixel(cx,   cy+1, dark);
     if (radius >= 2) {
-        fb.drawPixel(cx-1, cy-1, glowColor);
-        fb.drawPixel(cx+1, cy-1, glowColor);
-        fb.drawPixel(cx-1, cy+1, glowColor);
-        fb.drawPixel(cx+1, cy+1, glowColor);
+        fb.drawPixel(cx-1, cy-1, dark);
+        fb.drawPixel(cx+1, cy-1, dark);
+        fb.drawPixel(cx-1, cy+1, dark);
+        fb.drawPixel(cx+1, cy+1, dark);
     }
     if (radius >= 3) {
-        fb.drawPixel(cx-2, cy,   glowColor);
-        fb.drawPixel(cx+2, cy,   glowColor);
-        fb.drawPixel(cx,   cy-2, glowColor);
-        fb.drawPixel(cx,   cy+2, glowColor);
+        fb.drawPixel(cx-2, cy,   dark);
+        fb.drawPixel(cx+2, cy,   dark);
+        fb.drawPixel(cx,   cy-2, dark);
+        fb.drawPixel(cx,   cy+2, dark);
+        fb.drawPixel(cx-2, cy-1, dark);
+        fb.drawPixel(cx+2, cy-1, dark);
+        fb.drawPixel(cx-1, cy-2, dark);
+        fb.drawPixel(cx+1, cy-2, dark);
     }
 }
 
-// ===== КОРАБЛЬ ИГРОКА (48x56) =====
-// Сопла: два выхлопа col~17 и col~29, row~50-52
+// ============================================================
+//  ИГРОК (48x56)
+//  Сопла: col~17 и col~29, row~50 (нижняя часть спрайта)
+//  PLAYER_Y обеспечивает что нижняя часть не обрезана:
+//    py = GAME_BOT - PLAYER_H - 2  →  py + 56 = GAME_BOT - 2
+// ============================================================
 void spr_player(int px, int py, bool flash, int frameCount) {
     if (flash && (frameCount / 5) % 2 == 0) return;
+
     drawSpriteToFB(SPRITE_PLAYER, SPRITE_PLAYER_W, SPRITE_PLAYER_H,
                    px, py, PAL_PLAYER);
-    // Ореол сопел — чуть светлее выхлопа (#f4d7b2 -> 0xFFFF осветлён)
-    uint16_t glow = 0xF6F6;  // светло-кремовый ореол
-    drawExhaustGlow(px + 17, py + 51, 2, glow);
-    drawExhaustGlow(px + 29, py + 51, 2, glow);
+
+    // Затемняющий ореол над соплами — пульсирует раз в 8 кадров
+    // Тёмный на чётных фреймах группы, чуть светлее на нечётных
+    bool pulse = ((frameCount / 4) % 2 == 0);
+    uint16_t dim = pulse ? 0x0000 : 0x0841;  // чёрный / очень тёмный
+
+    drawExhaustDim(px + 17, py + 51, 3, dim);
+    drawExhaustDim(px + 29, py + 51, 3, dim);
 }
 
-// ===== БОСС (42x56) =====
-// Сопла: два выхлопа col~18 и col~23, row~0-2 (нос сверху)
+// ============================================================
+//  HEAVY (boss спрайт = тяжёлый враг) (42x56)
+//  Сопла: col~18 и col~23, верхняя часть (row~1-2)
+// ============================================================
 void spr_boss(int px, int py, int frame) {
     drawSpriteToFB(SPRITE_BOSS, SPRITE_BOSS_W, SPRITE_BOSS_H,
                    px, py, PAL_BOSS);
-    // Ореол сопел сверху (босс летит носом вниз — выхлоп вверху)
-    uint16_t glow = 0xEEF4;  // светло-золотистый
-    drawExhaustGlow(px + 18, py + 1, 2, glow);
-    drawExhaustGlow(px + 23, py + 1, 2, glow);
+    bool pulse = ((frame / 4) % 2 == 0);
+    uint16_t dim = pulse ? 0x0000 : 0x0841;
+    drawExhaustDim(px + 18, py + 1, 2, dim);
+    drawExhaustDim(px + 23, py + 1, 2, dim);
 }
 
-// ===== БАБОЧКА (48x62) =====
-// Сопла: два блока col~3 и col~44, row~48-51
+// ============================================================
+//  CRASHER (butterfly спрайт) (48x62)
+//  Сопла боковые: col~3, col~44, row~49
+// ============================================================
 void spr_butterfly(int px, int py, int frame) {
     drawSpriteToFB(SPRITE_BUTTERFLY, SPRITE_BUTTERFLY_W, SPRITE_BUTTERFLY_H,
                    px, py, PAL_BUTTERFLY);
-    // Ореол боковых сопел
-    uint16_t glow = 0x9F3E;  // светло-голубой (в тоне бабочки)
-    drawExhaustGlow(px + 3,  py + 49, 2, glow);
-    drawExhaustGlow(px + 44, py + 49, 2, glow);
+    bool pulse = ((frame / 4) % 2 == 0);
+    uint16_t dim = pulse ? 0x0000 : 0x0841;
+    drawExhaustDim(px + 3,  py + 49, 2, dim);
+    drawExhaustDim(px + 44, py + 49, 2, dim);
 }
 
-// ===== ПЧЕЛА (35x49) =====
-// Сопла: два блока col~11 и col~22, row~37-42
+// ============================================================
+//  STINGER (bee спрайт) (35x49)
+//  Сопла: col~11 и col~22, row~40
+// ============================================================
 void spr_bee(int px, int py, int frame) {
     drawSpriteToFB(SPRITE_BEE, SPRITE_BEE_W, SPRITE_BEE_H,
                    px, py, PAL_BEE);
-    // Ореол сопел
-    uint16_t glow = 0xCA85;  // оранжево-красный светлее
-    drawExhaustGlow(px + 11, py + 40, 2, glow);
-    drawExhaustGlow(px + 22, py + 40, 2, glow);
+    bool pulse = ((frame / 4) % 2 == 0);
+    uint16_t dim = pulse ? 0x0000 : 0x0841;
+    drawExhaustDim(px + 11, py + 40, 2, dim);
+    drawExhaustDim(px + 22, py + 40, 2, dim);
 }
 
-// ===== ПУЛЯ ИГРОКА (2x8) =====
+// ============================================================
+//  ПУЛЯ ИГРОКА (2x8)
+//  Белый сердечник + светло-синий ореол
+// ============================================================
 void spr_player_bullet(int px, int py) {
-    fb.drawFastVLine(px,     py, 8, PAL_PLAYER[8]);
-    fb.drawFastVLine(px + 1, py, 8, PAL_PLAYER[8]);
-    fb.drawPixel(px,     py, PAL_PLAYER[6]);
-    fb.drawPixel(px + 1, py, PAL_PLAYER[6]);
+    fb.drawFastVLine(px,     py, 8, PAL_PLAYER[6]);
+    fb.drawFastVLine(px + 1, py, 8, PAL_PLAYER[6]);
+    fb.drawPixel(px,     py, PAL_PLAYER[8]);
+    fb.drawPixel(px + 1, py, PAL_PLAYER[8]);
 }
 
-// ===== ПУЛЯ ВРАГА (2x6) =====
+// ============================================================
+//  ПУЛЯ ВРАГА (2x6)
+//  Красная + тёмно-красный хвост
+// ============================================================
 void spr_enemy_bullet(int px, int py) {
     fb.drawFastVLine(px,     py, 6, PAL_BEE[4]);
     fb.drawFastVLine(px + 1, py, 6, PAL_BEE[4]);
@@ -98,22 +129,22 @@ void spr_enemy_bullet(int px, int py) {
     fb.drawPixel(px + 1, py + 5, PAL_BEE[6]);
 }
 
-// ===== ВЗРЫВ (5 кадров) =====
+// ============================================================
+//  ВЗРЫВ (5 кадров — для процедурного взрыва без спрайта)
+// ============================================================
 void spr_explosion(int cx, int cy, int frame) {
     if (frame >= 5) return;
     static const uint8_t  radii[] = { 3, 6, 9, 7, 4 };
-    static const uint16_t outer[] = {
-        0xFF0C, 0xFD04, 0xFAA0, 0xDA65, 0x60E2
-    };
-    static const uint16_t inner[] = {
-        0xFFFF, 0xFF0C, 0xFD04, 0xFAA0, 0xA183
-    };
+    static const uint16_t outer[] = { 0xFF0C, 0xFD04, 0xFAA0, 0xDA65, 0x60E2 };
+    static const uint16_t inner[] = { 0xFFFF, 0xFF0C, 0xFD04, 0xFAA0, 0xA183 };
     fb.fillCircle(cx, cy, radii[frame], outer[frame]);
     if (radii[frame] > 2)
         fb.fillCircle(cx, cy, radii[frame] - 2, inner[frame]);
 }
 
-// ===== ИКОНКА ЖИЗНИ (8x6) =====
+// ============================================================
+//  ИКОНКА ЖИЗНИ (8x6)
+// ============================================================
 void spr_life_icon(int px, int py) {
     fb.drawPixel(px + 3, py,     PAL_PLAYER[6]);
     fb.drawPixel(px + 4, py,     PAL_PLAYER[6]);
@@ -125,7 +156,9 @@ void spr_life_icon(int px, int py) {
     fb.drawPixel(px + 6, py + 5, PAL_PLAYER[9]);
 }
 
-// ===== ЗВЕЗДА ФОНА =====
+// ============================================================
+//  ЗВЕЗДА ФОНА
+// ============================================================
 void spr_star(int px, int py, uint16_t color) {
     fb.drawPixel(px, py, color);
 }
