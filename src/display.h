@@ -1,15 +1,9 @@
 #pragma once
 #include <TFT_eSPI.h>
 
-// ============================================================
-//  display.h — графический движок
-// ============================================================
-
-// Глобальные объекты — объявления (extern)
 extern TFT_eSPI   tft;
 extern TFT_eSprite fb;
 
-// Цветовая палитра (RGB565)
 #define COL_BLACK     0x0000
 #define COL_WHITE     0xFFFF
 #define COL_CYAN      0x07FF
@@ -25,7 +19,8 @@ extern TFT_eSprite fb;
 #define COL_DARKBLUE  0x18CE
 #define COL_GOLD      0xFEA0
 
-void display_init();
+void display_init();           // инит железа (без спрайта)
+void display_create_sprite();  // создать спрайт (после экрана загрузки)
 void display_flush();
 void display_brightness(uint8_t val);
 int  display_get_brightness();

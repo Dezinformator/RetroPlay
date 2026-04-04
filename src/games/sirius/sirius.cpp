@@ -9,686 +9,653 @@
 #include <math.h>
 
 // ============================================================
-//  sirius.cpp — ТОЛЬКО общая игровая механика
-//
-//  Всё специфичное для уровня (волны, босс, его коллизии)
-//  находится в level1.cpp.
+//  sirius.cpp — игровая механика
 // ============================================================
 
-// ===== ГЛОБАЛЬНЫЕ ОБЪЕКТЫ =====
-Player    player;
-Enemy     enemies[MAX_ENEMIES];
-Bullet    pBullets[MAX_P_BULLETS];
-Bullet    eBullets[MAX_E_BULLETS];
-Explosion explosions[MAX_EXPLOSIONS];
-Formation formation;
-GameState gameState;
-int       frameCount;
-bool      nastyaMode;
+Player         player;
+Enemy          enemies[MAX_ENEMIES];
+PlayerBullet   pBullets[MAX_P_BULLETS];
+EnemyBullet    eBullets[MAX_E_BULLETS];
+Explosion      explosions[MAX_EXPLOSIONS];
+Powerup        powerups[MAX_POWERUPS];
+ActiveEffects  fx;
+GameState      gameState;
+int            frameCount;
+bool           nastyaMode;
 
-// ===== ФОНОВЫЕ ЗВЁЗДЫ =====
-static struct Star {
-    uint8_t  x;
-    int16_t  y;
-    uint8_t  speed;
-    uint16_t color;
-} stars[STAR_COUNT];
+static struct Star { uint8_t x; int16_t y; uint8_t spd; uint16_t col; } stars[STAR_COUNT];
+static int pauseSel = 0;
 
-// ===== ПАУЗА =====
-static int pauseSettingSel = 0;
+// Счётчики системы дропов — объявляем здесь чтобы player_take_hit мог их сбросить
+static uint8_t killsSinceWeapon = 0;
+static uint8_t killsSinceAny    = 0;
+static bool    weaponDropped    = false;
 
 // ============================================================
-//  Инициализация
+//  Вспомогательные
 // ============================================================
-void game_init() {
-    memset(enemies,    0, sizeof(enemies));
-    memset(pBullets,   0, sizeof(pBullets));
-    memset(eBullets,   0, sizeof(eBullets));
-    memset(explosions, 0, sizeof(explosions));
-    memset(&formation, 0, sizeof(formation));
-
-    player.x            = (SCR_W - PLAYER_W) / 2.0f;
-    player.y            = GAME_BOT - PLAYER_H - 2;
-    player.lives        = PLAYER_LIVES;
-    player.score        = 0;
-    player.hiScore      = sdcard_ready() ? sdcard_load_hiscore() : 0;
-    player.invTimer     = 0;
-    player.shieldActive = false;
-    player.shieldTimer  = 0;
-    player.laserTimer   = 0;
-    player.chargeFrames = 0;
-    player.chargeFiring = false;
-    player.chargeBall.active = false;
-
-    nastyaMode = false;
-
-    for (int i = 0; i < STAR_COUNT; i++) {
-        stars[i].x     = random(0, SCR_W);
-        stars[i].y     = random(GAME_TOP, GAME_BOT);
-        stars[i].speed = (i % 3 == 0) ? 2 : 1;
-        uint8_t bri    = 80 + random(0, 80);
-        stars[i].color = fb.color565(bri, bri, bri);
-    }
-
-    gameState  = STATE_PLAYING;
-    frameCount = 0;
-
-    level1_init();
+bool aabb_hit(float ax,float ay,uint8_t aw,uint8_t ah,
+              float bx,float by,uint8_t bw,uint8_t bh) {
+    uint8_t sx=aw/5,sy=ah/5,sx2=bw/5,sy2=bh/5;
+    return (ax+sx)<(bx+bw-sx2)&&(ax+aw-sx)>(bx+sx2)&&
+           (ay+sy)<(by+bh-sy2)&&(ay+ah-sy)>(by+sy2);
 }
 
-// ============================================================
-//  Публичные вспомогательные (вызываются из level1.cpp)
-// ============================================================
-bool aabb_hit(float ax, float ay, uint8_t aw, uint8_t ah,
-              float bx, float by, uint8_t bw, uint8_t bh) {
-    uint8_t sAW = aw / 5, sAH = ah / 5;
-    uint8_t sBW = bw / 5, sBH = bh / 5;
-    return (ax + sAW) < (bx + bw - sBW) &&
-           (ax + aw - sAW) > (bx + sBW) &&
-           (ay + sAH) < (by + bh - sBH) &&
-           (ay + ah - sAH) > (by + sBH);
+void spawn_explosion(float x,float y,uint8_t size) {
+    for (int i=0;i<MAX_EXPLOSIONS;i++)
+        if (!explosions[i].active) { explosions[i]={true,x,y,0,size,2}; return; }
 }
 
-void spawn_explosion(float x, float y, uint8_t size) {
-    for (int i = 0; i < MAX_EXPLOSIONS; i++) {
-        if (!explosions[i].active) {
-            explosions[i].active = true;
-            explosions[i].x      = x;
-            explosions[i].y      = y;
-            explosions[i].frame  = 0;
-            explosions[i].size   = size;
-            explosions[i].timer  = 2;  // 2 кадра на фрейм = быстрее
-            return;
-        }
-    }
+void spawn_powerup_at(float x,float y,uint8_t type) {
+    for (int i=0;i<MAX_POWERUPS;i++)
+        if (!powerups[i].active) { powerups[i]={true,type,x,y}; return; }
 }
 
-void player_bullet_fire(float x, float y) {
-    for (int i = 0; i < MAX_P_BULLETS; i++) {
+void fire_player_bullet(float x,float y,float vx,float vy) {
+    for (int i=0;i<MAX_P_BULLETS;i++)
         if (!pBullets[i].active) {
-            pBullets[i].active = true;
-            pBullets[i].x      = x;
-            pBullets[i].y      = y;
-            pBullets[i].vx     = 0.0f;
-            pBullets[i].vy     = -(float)P_BULLET_SPEED;
-            pBullets[i].type   = 0;
-            pBullets[i].damage = 1;
+            pBullets[i]={true,x,y,vx,vy,0,false};
             return;
         }
-    }
 }
 
-void enemy_bullet_fire(float x, float y, float vx, float vy, uint8_t type) {
-    for (int i = 0; i < MAX_E_BULLETS; i++) {
-        if (!eBullets[i].active) {
-            eBullets[i].active = true;
-            eBullets[i].x      = x;
-            eBullets[i].y      = y;
-            eBullets[i].vx     = vx;
-            eBullets[i].vy     = vy;
-            eBullets[i].type   = type;
-            eBullets[i].damage = 1;
+void fire_crossed(float x,float y) {
+    // Crossed летит прямо вверх с начальным кадром анимации
+    for (int i=0;i<MAX_P_BULLETS;i++)
+        if (!pBullets[i].active) {
+            pBullets[i]={true,x,y,0,-(float)P_BULLET_SPEED,0,true};
             return;
         }
-    }
 }
 
-void enemy_spawn(uint8_t type, uint8_t pattern,
-                 float x, float y,
-                 float speedX, float speedY,
-                 uint8_t shootInterval,
-                 float formOffsetX) {
-    for (int i = 0; i < MAX_ENEMIES; i++) {
+void enemy_bullet_fire(float x,float y,float vx,float vy,uint8_t type) {
+    for (int i=0;i<MAX_E_BULLETS;i++)
+        if (!eBullets[i].active) { eBullets[i]={true,x,y,vx,vy,type}; return; }
+}
+
+void player_take_hit() {
+    if (player.invTimer>0||nastyaMode) return;
+    if (fx.hasShield) { fx.hasShield=false; audio_play(SFX_SHIELD_END); return; }
+    player.lives--;
+    // Сбрасываем все оружейные бонусы при смерти
+    fx.has3way=false; fx.hasLaser=false; fx.hasCrossed=false;
+    fx.hasRapid=false; fx.bombs=0;
+    // Сбрасываем счётчики дропа — после смерти оружие выпадет быстро
+    killsSinceWeapon=0; killsSinceAny=0; weaponDropped=false;
+    spawn_explosion(player.x+PLAYER_W/2.0f,(float)player.y+PLAYER_H/2.0f,2);
+    audio_play(SFX_PLAYER_HIT);
+    player.invTimer=PLAYER_INV_FRAMES;
+    if (player.lives<=0) {
+        audio_play(SFX_EXPLOSION);
+        gameState=STATE_GAME_OVER;
+        if (player.score>player.hiScore) {
+            player.hiScore=player.score;
+            if (sdcard_ready()) sdcard_save_hiscore(player.hiScore);
+        }
+    } else gameState=STATE_PLAYER_DEAD;
+}
+
+void level_complete() { gameState=STATE_STAGE_CLEAR; audio_play(SFX_STAGE_CLEAR); }
+
+// ============================================================
+//  Спавн врагов
+// ============================================================
+void enemy_spawn_strider(float x,float y,float speedY,uint8_t si) {
+    for (int i=0;i<MAX_ENEMIES;i++)
         if (!enemies[i].active) {
-            Enemy& e        = enemies[i];
-            e.active        = true;
-            e.type          = type;
-            e.pattern       = pattern;
-            e.x             = x;
-            e.y             = y;
-            e.speedX        = speedX;
-            e.speedY        = speedY;
-            e.shootTimer    = shootInterval + random(0, 20);
-            e.shootInterval = shootInterval;
-            e.hitFlash      = 0;
-            e.formationMode = false;
-            e.kamikazeActive= false;
-            e.stepX         = (x < SCR_W / 2) ? 1.8f : -1.8f;
-            e.angle         = 0.0f;
-            e.snakeIdx      = 0;
-            e.formOffsetX   = formOffsetX;
-            switch (type) {
-                case ETYPE_STINGER: e.hp = HP_STINGER; break;
-                case ETYPE_HEAVY:   e.hp = HP_HEAVY;   break;
-                case ETYPE_CRASHER: e.hp = HP_CRASHER;  break;
-                default:            e.hp = 1;           break;
+            Enemy& e=enemies[i]; memset(&e,0,sizeof(e));
+            e.active=true; e.type=ETYPE_STRIDER;
+            e.x=x; e.y=y; e.speedY=speedY;
+            e.hp=ENEMY_HP(ETYPE_STRIDER);
+            e.shootTimer=si+(uint8_t)random(0,20);
+            e.shootInterval=si;
+            e.stepX=(x<SCR_W/2)?1.5f:-1.5f;
+            return;
+        }
+}
+
+void enemy_spawn_stinger_group(float* xs,uint8_t count,uint8_t groupId) {
+    for (uint8_t i=0;i<count&&i<5;i++)
+        for (int k=0;k<MAX_ENEMIES;k++)
+            if (!enemies[k].active) {
+                Enemy& e=enemies[k]; memset(&e,0,sizeof(e));
+                e.active=true; e.type=ETYPE_A_STINGER;
+                e.x=xs[i]; e.y=-(float)(i*30+20);
+                e.targetX=xs[i]; e.targetY=(float)STINGER_HOLD_Y;
+                e.speedY=2.5f; e.hp=ENEMY_HP(ETYPE_A_STINGER);
+                e.stingState=STING_HOLDING;
+                e.formIdx=i; e.formGroup=groupId; e.holdTimer=0;
+                break;
+            }
+}
+
+void enemy_spawn_octopus(float x,float y) {
+    for (int i=0;i<MAX_ENEMIES;i++)
+        if (!enemies[i].active) {
+            Enemy& e=enemies[i]; memset(&e,0,sizeof(e));
+            e.active=true; e.type=ETYPE_OCTOPUS;
+            e.x=x; e.y=y; e.speedY=0.6f;
+            e.hp=ENEMY_HP(ETYPE_OCTOPUS);
+            e.shootTimer=60+(uint8_t)random(0,20);
+            e.shootInterval=70;
+            e.stepX=(x<SCR_W/2)?1.2f:-1.2f;
+            return;
+        }
+}
+
+// ============================================================
+//  Бонусы
+// ============================================================
+static bool canDrop(uint8_t t) {
+    if (t==PU_3WAY||t==PU_LASER||t==PU_CROSSED)
+        return !fx.has3way && !fx.hasLaser && !fx.hasCrossed;
+    if (t==PU_RAPID)  return !fx.hasRapid;
+    if (t==PU_SHIELD) return !fx.hasShield;
+    if (t==PU_BOMB)   return fx.bombs < MAX_BOMBS;
+    return true;
+}
+
+static bool alreadyOnScreen(uint8_t t) {
+    for (int i=0;i<MAX_POWERUPS;i++)
+        if (powerups[i].active && powerups[i].type==t) return true;
+    return false;
+}
+
+// ── Счётчики для гарантированных дропов ─────────────────────
+
+static void tryDrop(float x, float y) {
+    killsSinceAny++;
+    if (!fx.has3way && !fx.hasLaser && !fx.hasCrossed) killsSinceWeapon++;
+
+    // ── Гарантированный дроп оружия ──────────────────────────
+    // Если прошло 12+ убийств без оружия И игрок без оружия → гарантия
+    bool forceWeapon = (killsSinceWeapon >= 12);
+    // Первое оружие всегда на убийстве 5-8 (начало уровня)
+    if (!weaponDropped && killsSinceWeapon >= 5) forceWeapon = true;
+
+    if (forceWeapon) {
+        // Случайно выбираем одно из трёх оружий
+        static const uint8_t weapons[] = {PU_3WAY, PU_LASER, PU_CROSSED};
+        // Перемешиваем выбор чтобы не было предсказуемости
+        uint8_t w = weapons[random(0, 3)];
+        if (canDrop(w) && !alreadyOnScreen(w)) {
+            spawn_powerup_at(x, y, w);
+            killsSinceWeapon = 0;
+            weaponDropped = true;
+            return;
+        }
+    }
+
+    // ── Гарантированный любой дроп каждые 6-8 убийств ────────
+    bool forceDrop = (killsSinceAny >= 6 + random(0, 3));
+    if (!forceDrop && random(0, 100) >= 22) return;  // 22% базовый шанс
+
+    killsSinceAny = 0;
+
+    // ── Взвешенный список кандидатов ─────────────────────────
+    // Без оружия: шанс 35% что выпадет оружие
+    // С оружием: только утилиты
+    struct Candidate { uint8_t type; uint8_t weight; };
+    Candidate pool[PU_COUNT];
+    uint8_t n = 0;
+    uint16_t totalW = 0;
+
+    bool hasWeapon = fx.has3way || fx.hasLaser || fx.hasCrossed;
+
+    for (uint8_t t=0; t<PU_COUNT; t++) {
+        if (!canDrop(t)) continue;
+        if (alreadyOnScreen(t)) continue;
+        uint8_t w = 0;
+        switch(t) {
+            case PU_COIN:       w = 10; break;  // часто
+            case PU_BONUS_PTS:  w = 6;  break;
+            case PU_EXTRA_LIFE: w = 4;  break;
+            case PU_SPEEDUP:    w = 5;  break;
+            case PU_RAPID:      w = 6;  break;
+            case PU_SHIELD:     w = 5;  break;
+            case PU_BOMB:       w = 3;  break;  // редко
+            // Оружие: только если нет активного оружия
+            case PU_3WAY:
+            case PU_LASER:
+            case PU_CROSSED:    w = hasWeapon ? 0 : 8; break;
+        }
+        if (w > 0) { pool[n++] = {t, w}; totalW += w; }
+    }
+    if (n == 0 || totalW == 0) return;
+
+    uint16_t roll = (uint16_t)random(0, totalW);
+    uint16_t acc = 0;
+    for (uint8_t i=0; i<n; i++) {
+        acc += pool[i].weight;
+        if (roll < acc) {
+            spawn_powerup_at(x, y, pool[i].type);
+            // Если выпало оружие — сбрасываем счётчик
+            uint8_t t = pool[i].type;
+            if (t==PU_3WAY||t==PU_LASER||t==PU_CROSSED) {
+                killsSinceWeapon = 0;
+                weaponDropped = true;
             }
             return;
         }
     }
 }
 
-void player_take_hit() {
-    if (player.invTimer > 0 || nastyaMode) return;
-    player.lives--;
-    spawn_explosion(player.x + PLAYER_W/2, (float)player.y + PLAYER_H/2, 2);
-    audio_play(SFX_PLAYER_HIT);
-    player.invTimer = PLAYER_INV_FRAMES;
-    if (player.lives <= 0) {
-        audio_play(SFX_EXPLOSION);
-        gameState = STATE_GAME_OVER;
-        if (player.score > player.hiScore) {
-            player.hiScore = player.score;
-            if (sdcard_ready()) sdcard_save_hiscore(player.hiScore);
-        }
-    } else {
-        gameState = STATE_PLAYER_DEAD;
+static void applyPU(uint8_t t) {
+    switch(t) {
+        // Оружия взаимоисключающие
+        case PU_3WAY:
+            fx.hasLaser=false; fx.hasCrossed=false;
+            fx.has3way=true; audio_play(SFX_EXTRA_LIFE); break;
+        case PU_LASER:
+            fx.has3way=false; fx.hasCrossed=false;
+            fx.hasLaser=true; fx.laserCooldown=0; fx.laserTickCount=0;
+            audio_play(SFX_BOMB); break;
+        case PU_CROSSED:
+            fx.has3way=false; fx.hasLaser=false;
+            fx.hasCrossed=true; audio_play(SFX_EXTRA_LIFE); break;
+        case PU_RAPID:   fx.hasRapid=true; audio_play(SFX_EXTRA_LIFE); break;
+        case PU_SHIELD:  fx.hasShield=true; audio_play(SFX_EXTRA_LIFE); break;
+        case PU_BOMB:
+            if(fx.bombs<MAX_BOMBS){fx.bombs++;audio_play(SFX_EXTRA_LIFE);} break;
+        case PU_BONUS_PTS: fx.timerBonusPts=PU_DURATION_BONUS_PTS; audio_play(SFX_EXTRA_LIFE); break;
+        case PU_COIN:    player.score+=200; audio_play(SFX_ENEMY_HIT); break;
+        case PU_EXTRA_LIFE:player.lives=min((int)player.lives+1,5); audio_play(SFX_EXTRA_LIFE); break;
+        case PU_SPEEDUP: fx.timerSpeedup=PU_DURATION_SPEEDUP; audio_play(SFX_EXTRA_LIFE); break;
     }
 }
 
-void level_complete() {
-    gameState = STATE_STAGE_CLEAR;
-    audio_play(SFX_STAGE_CLEAR);
+// ============================================================
+//  Попадание по врагу
+// ============================================================
+static void hit_enemy(int idx, uint8_t dmg) {
+    Enemy& e=enemies[idx];
+    e.hp-=dmg; e.hitFlash=HIT_FLASH_FRAMES;
+    audio_play(SFX_ENEMY_HIT);
+    if (e.hp<=0) {
+        uint16_t pts=ENEMY_SCORE(e.type)*(fx.timerBonusPts>0?2:1);
+        player.score+=pts;
+        spawn_explosion(e.x+ENEMY_W(e.type)/2.0f,e.y+ENEMY_H(e.type)/2.0f,
+                        e.type==ETYPE_OCTOPUS?2:1);
+        audio_play(SFX_EXPLOSION);
+        tryDrop(e.x+ENEMY_W(e.type)/2.0f-12,e.y);
+        e.active=false;
+    }
+}
+
+// ============================================================
+//  Stinger: предвычисление статуса групп
+// ============================================================
+static uint8_t lastDiver[8];
+static bool    grpHasDiver[8];
+static uint8_t grpNextIdx[8];
+
+static void stinger_precompute() {
+    for (int g=0;g<8;g++) {
+        grpHasDiver[g]=false;
+        uint8_t ld=lastDiver[g], nextF=255, minF=255;
+        for (int i=0;i<MAX_ENEMIES;i++) {
+            Enemy& e=enemies[i];
+            if (!e.active||e.type!=ETYPE_A_STINGER||(e.formGroup%8)!=g) continue;
+            if (e.stingState==STING_DIVING||e.stingState==STING_RETURNING) grpHasDiver[g]=true;
+            if (e.stingState==STING_HOLDING) {
+                if (e.formIdx<minF) minF=e.formIdx;
+                if (e.formIdx>ld&&e.formIdx<nextF) nextF=e.formIdx;
+            }
+        }
+        grpNextIdx[g]=(nextF<255)?nextF:minF;
+    }
 }
 
 // ============================================================
 //  Движение врагов
 // ============================================================
-static void update_enemy_movement(Enemy& e) {
-    float px = player.x + PLAYER_W / 2.0f;
-
-    switch (e.pattern) {
-        case PAT_A_DIVE:
-            e.y += e.speedY;
-            if (e.y > 40) {
-                if (e.x < px) e.x += 1.2f;
-                else if (e.x > px) e.x -= 1.2f;
-            }
-            break;
-
-        case PAT_B_HLINE:
-            if (formation.active && !formation.broken) {
-                float dx = formation.targetX - formation.leaderX;
-                formation.leaderX += constrain(dx, -1.5f, 1.5f);
-                if (fabsf(dx) < 2.0f)
-                    formation.targetX = (float)(30 + random(0, SCR_W - 60));
-                e.x = formation.leaderX + e.formOffsetX;
-                e.y += 0.8f;
-                if (e.y > 160 || e.hitFlash > 0) {
-                    formation.broken = true;
-                    formation.active = false;
-                }
-            } else {
-                e.y += 0.8f;
-                if (e.x < px) e.x += 0.8f;
-                else e.x -= 0.8f;
-            }
-            break;
-
-        case PAT_C_ZIGZAG:
-            e.x += e.stepX;
-            e.y += 0.8f;
-            if (e.x <= 15 || e.x >= SCR_W - CRASHER_W - 15)
-                e.stepX = -e.stepX;
-            break;
-
-        case PAT_D_SNAKE:
-            e.angle += 0.06f;
-            if (e.snakeIdx == 0) {
-                e.x = (SCR_W / 2.0f) + sinf(e.angle) * 40.0f;
-                e.y += 1.2f;
-            } else {
-                for (int k = 0; k < MAX_ENEMIES; k++) {
-                    if (enemies[k].active &&
-                        enemies[k].pattern == PAT_D_SNAKE &&
-                        enemies[k].snakeIdx == 0) {
-                        float targetX = enemies[k].x;
-                        e.x += (targetX - e.x) * 0.12f;
-                        e.y += 1.2f;
-                        if (e.y < enemies[k].y - e.snakeIdx * 22.0f - 60)
-                            e.y += 0.5f;
-                        break;
-                    }
+static void update_stinger(Enemy& e) {
+    uint8_t g=e.formGroup%8;
+    switch(e.stingState) {
+        case STING_HOLDING:
+            if (e.y<e.targetY){e.y+=e.speedY;if(e.y>=e.targetY)e.y=e.targetY;break;}
+            e.angle+=0.04f;
+            e.x=e.targetX+sinf(e.angle+e.formIdx)*4.0f;
+            if (!grpHasDiver[g]) {
+                if (e.holdTimer>0){e.holdTimer--;break;}
+                if (e.formIdx==grpNextIdx[g]) {
+                    e.stingState=STING_DIVING;
+                    lastDiver[g]=e.formIdx;
+                    e.holdTimer=45;
+                    grpHasDiver[g]=true;
                 }
             }
             break;
-
-        case PAT_E_KAMIKAZE:
-            e.y += e.speedY;
-            if (!e.kamikazeActive &&
-                (e.y > KAMIKAZE_ACTIVATE_Y ||
-                 fabsf(e.x - px) < KAMIKAZE_ACTIVATE_DIST)) {
-                e.kamikazeActive = true;
-            }
-            if (e.kamikazeActive) {
-                e.speedY = 6.0f;
-                e.x += (px - e.x) / 10.0f;
-            }
+        case STING_DIVING:
+            e.x+=constrain((player.x+PLAYER_W/2.0f-e.x)*0.04f,-2.0f,2.0f);
+            e.y+=STINGER_DIVE_SPD;
+            if (e.y>GAME_BOT-20) e.stingState=STING_RETURNING;
+            if (e.y>GAME_BOT+10) { e.active=false; return; }
             break;
-
-        default:
-            e.y += e.speedY;
-            break;
-    }
-
-    uint8_t ew = (e.type == ETYPE_STINGER) ? STINGER_W :
-                 (e.type == ETYPE_HEAVY)   ? HEAVY_W   : CRASHER_W;
-    e.x = constrain(e.x, 0.0f, (float)(SCR_W - ew));
-}
-
-// ============================================================
-//  Стрельба врагов
-// ============================================================
-static void update_enemy_shoot(Enemy& e) {
-    if (e.shootInterval == 0) return;
-    if (e.shootTimer > 0) { e.shootTimer--; return; }
-    e.shootTimer = e.shootInterval;
-
-    float cx = e.x;
-    float cy = e.y;
-
-    switch (e.type) {
-        case ETYPE_HEAVY: {
-            float gx = cx + HEAVY_W / 2.0f;
-            enemy_bullet_fire(gx, cy + HEAVY_H - 5, 0.0f, (float)E_BULLET_SPEED, 1);
+        case STING_RETURNING: {
+            float dx=e.targetX-e.x, dy=e.targetY-e.y;
+            float dist=sqrtf(dx*dx+dy*dy);
+            if (dist<2.0f){e.x=e.targetX;e.y=e.targetY;e.stingState=STING_HOLDING;e.holdTimer=30;}
+            else{e.x+=dx/dist*STINGER_RETURN_SPD;e.y+=dy/dist*STINGER_RETURN_SPD;}
             break;
         }
-        case ETYPE_CRASHER: {
-            float tx = player.x + PLAYER_W / 2.0f - (cx + CRASHER_W / 2.0f);
-            float ty = (float)player.y - cy;
-            float len = sqrtf(tx*tx + ty*ty);
-            if (len > 0.1f) { tx /= len; ty /= len; }
-            enemy_bullet_fire(cx + CRASHER_W / 2, cy + CRASHER_H - 5,
-                              tx * ENERGY_BULLET_SPEED,
-                              ty * ENERGY_BULLET_SPEED, 2);
-            break;
-        }
-        default: break;
+    }
+}
+
+static void update_strider(Enemy& e) {
+    e.y+=e.speedY;
+    e.x+=e.stepX;
+    if (e.x<=5||e.x>=SCR_W-ENEMY_W(ETYPE_STRIDER)-5) e.stepX=-e.stepX;
+    for (int i=0;i<MAX_ENEMIES;i++) {
+        if (&enemies[i]==&e||!enemies[i].active||enemies[i].type!=ETYPE_STRIDER) continue;
+        float dx=e.x-enemies[i].x, dy=e.y-enemies[i].y;
+        float dist=sqrtf(dx*dx+dy*dy);
+        float minD=(float)ENEMY_W(ETYPE_STRIDER)+2;
+        if (dist>0&&dist<minD) e.x+=(dx/dist)*(minD-dist)*0.5f;
+    }
+    e.x=constrain(e.x,0.0f,(float)(SCR_W-ENEMY_W(ETYPE_STRIDER)));
+}
+
+static void update_octopus(Enemy& e) {
+    e.y+=e.speedY;
+    e.x+=e.stepX;
+    if (e.x<=10||e.x>=SCR_W-ENEMY_W(ETYPE_OCTOPUS)-10) e.stepX=-e.stepX;
+    e.x=constrain(e.x,0.0f,(float)(SCR_W-ENEMY_W(ETYPE_OCTOPUS)));
+}
+
+static void update_shoot(Enemy& e) {
+    if (e.shootInterval==0||e.type==ETYPE_A_STINGER) return;
+    if (e.shootTimer>0){e.shootTimer--;return;}
+    e.shootTimer=e.shootInterval;
+    float cx=e.x+ENEMY_W(e.type)/2.0f;
+    float cy=e.y+ENEMY_H(e.type)-4;
+    if (e.type==ETYPE_STRIDER) {
+        enemy_bullet_fire(cx,cy,0,(float)E_BULLET_SPEED,1);
+    } else if (e.type==ETYPE_OCTOPUS) {
+        float tx=player.x+PLAYER_W/2.0f-cx, ty=(float)player.y-cy;
+        float len=sqrtf(tx*tx+ty*ty);
+        if (len>0.1f) enemy_bullet_fire(cx,cy,tx/len*ENERGY_BULLET_SPEED*0.4f,(float)ENERGY_BULLET_SPEED,2);
     }
 }
 
 // ============================================================
-//  Обновление пуль
+//  Стрельба игрока
 // ============================================================
-static void update_bullets() {
-    for (int i = 0; i < MAX_P_BULLETS; i++) {
-        if (!pBullets[i].active) continue;
-        pBullets[i].x += pBullets[i].vx;
-        pBullets[i].y += pBullets[i].vy;
-        if (pBullets[i].y < GAME_TOP - 10) pBullets[i].active = false;
+static void firePlayer() {
+    float bx=player.x+PLAYER_W/2.0f-1;
+    float by=(float)player.y;
+    float spd=-(float)P_BULLET_SPEED;
+
+    if (fx.hasCrossed) {
+        // Crossed: один снаряд по центру
+        fire_crossed(bx, by);
+    } else if (fx.has3way) {
+        // 3 пули с обычной скоростью
+        fire_player_bullet(bx,    by, 0,    spd);
+        fire_player_bullet(bx-7,  by+5, -2.0f, spd*0.9f);
+        fire_player_bullet(bx+7,  by+5,  2.0f, spd*0.9f);
+    } else {
+        fire_player_bullet(bx, by, 0, spd);
     }
-    for (int i = 0; i < MAX_E_BULLETS; i++) {
-        if (!eBullets[i].active) continue;
-        eBullets[i].x += eBullets[i].vx;
-        eBullets[i].y += eBullets[i].vy;
-        if (eBullets[i].y > GAME_BOT + 10 || eBullets[i].y < GAME_TOP - 10 ||
-            eBullets[i].x < -10 || eBullets[i].x > SCR_W + 10)
-            eBullets[i].active = false;
-    }
+    // Чередуем вид пули
+    fx.shotToggle = !fx.shotToggle;
+    audio_play(SFX_SHOOT);
 }
 
 // ============================================================
-//  Взрывы — 8 фреймов, 2 кадра на фрейм → быстрее исчезают
+//  Лазер — тикающий урон
 // ============================================================
-static void update_explosions() {
-    for (int i = 0; i < MAX_EXPLOSIONS; i++) {
-        if (!explosions[i].active) continue;
-        if (explosions[i].timer > 0) { explosions[i].timer--; continue; }
-        explosions[i].frame++;
-        explosions[i].timer = 2;
-        if (explosions[i].frame >= 6) explosions[i].active = false;
+static void update_laser() {
+    if (!fx.hasLaser) return;
+    // Анимация кадра
+    if (fx.laserAnimTimer>0) fx.laserAnimTimer--;
+    else {
+        fx.laserAnimTimer=3;
+        fx.laserFrame=(fx.laserFrame+1)% 5;
     }
+    if (fx.laserCooldown>0){fx.laserCooldown--;return;}
+    if (fx.laserTickTimer>0){fx.laserTickTimer--;return;}
+    fx.laserTickTimer=LASER_TICK_INTERVAL;
+    float lx=player.x+PLAYER_W/2.0f-LASER_WIDTH/2.0f;
+    uint8_t lh=(uint8_t)(player.y-GAME_TOP);
+    for (int i=0;i<MAX_ENEMIES;i++) {
+        if (!enemies[i].active) continue;
+        if (aabb_hit(lx,(float)GAME_TOP,(uint8_t)LASER_WIDTH,lh,
+                     enemies[i].x,enemies[i].y,ENEMY_W(enemies[i].type),ENEMY_H(enemies[i].type)))
+            hit_enemy(i,1);
+    }
+    level1_check_laser(lx,(float)GAME_TOP,(uint8_t)LASER_WIDTH,lh);
+    fx.laserTickCount++;
+    if (fx.laserTickCount>=LASER_TICKS_PER_BURST){fx.laserTickCount=0;fx.laserCooldown=LASER_COOLDOWN;}
 }
 
 // ============================================================
-//  Коллизии: пули игрока ↔ рядовые враги
-//  Коллизии с боссом → level1.cpp через level1_check_player_bullets()
+//  Бомба SW3
 // ============================================================
-static void check_bullet_enemy_collisions() {
-    for (int b = 0; b < MAX_P_BULLETS; b++) {
-        if (!pBullets[b].active) continue;
-        for (int e = 0; e < MAX_ENEMIES; e++) {
-            if (!enemies[e].active) continue;
-            uint8_t ew, eh;
-            switch (enemies[e].type) {
-                case ETYPE_STINGER: ew=STINGER_W; eh=STINGER_H; break;
-                case ETYPE_HEAVY:   ew=HEAVY_W;   eh=HEAVY_H;   break;
-                default:            ew=CRASHER_W; eh=CRASHER_H; break;
-            }
-            if (aabb_hit(pBullets[b].x, pBullets[b].y, 2, 8,
-                         enemies[e].x, enemies[e].y, ew, eh)) {
-                pBullets[b].active    = false;
-                enemies[e].hp        -= pBullets[b].damage;
-                enemies[e].hitFlash   = HIT_FLASH_FRAMES;
-                audio_play(SFX_ENEMY_HIT);
-                if (enemies[e].hp <= 0) {
-                    player.score += (enemies[e].type == ETYPE_STINGER) ? SCORE_STINGER :
-                                    (enemies[e].type == ETYPE_HEAVY)   ? SCORE_HEAVY   : SCORE_CRASHER;
-                    spawn_explosion(enemies[e].x + ew/2, enemies[e].y + eh/2, 1);
-                    audio_play(SFX_EXPLOSION);
-                    enemies[e].active = false;
-                    if (enemies[e].type == ETYPE_HEAVY) {
-                        formation.broken = true;
-                        formation.active = false;
-                    }
-                }
-                break;
-            }
-        }
-    }
-}
-
-// ============================================================
-//  Коллизии: пули/камикадзе врагов ↔ игрок
-// ============================================================
-static void check_player_hit_by_enemies() {
-    if (player.invTimer > 0 || nastyaMode) return;
-    float px = player.x, py = (float)player.y;
-
-    for (int i = 0; i < MAX_E_BULLETS; i++) {
-        if (!eBullets[i].active) continue;
-        if (aabb_hit(eBullets[i].x, eBullets[i].y, 4, 6, px, py, PLAYER_W, PLAYER_H)) {
-            if (player.shieldActive) { eBullets[i].active = false; continue; }
-            eBullets[i].active = false;
-            player_take_hit();
-            return;
-        }
-    }
-
-    for (int e = 0; e < MAX_ENEMIES; e++) {
-        if (!enemies[e].active) continue;
-        if (enemies[e].pattern != PAT_E_KAMIKAZE &&
-            enemies[e].pattern != PAT_A_DIVE) continue;
-        uint8_t ew = STINGER_W, eh = STINGER_H;
-        if (aabb_hit(enemies[e].x, enemies[e].y, ew, eh, px, py, PLAYER_W, PLAYER_H)) {
-            if (player.shieldActive) {
-                enemies[e].active = false;
-                spawn_explosion(enemies[e].x + ew/2, enemies[e].y + eh/2, 0);
-                continue;
-            }
-            enemies[e].active = false;
-            spawn_explosion(enemies[e].x + ew/2, enemies[e].y + eh/2, 0);
-            player_take_hit();
-            return;
-        }
-    }
-}
-
-// ============================================================
-//  Управление игроком
-// ============================================================
-static void update_player_input() {
-    int axis = joystick_axis_x();
-    int spd  = nastyaMode ? PLAYER_SPEED * NASTYA_SPEED_MULT : PLAYER_SPEED;
-    player.x += axis * spd;
-    player.x  = constrain(player.x, 0.0f, (float)(SCR_W - PLAYER_W));
-
-    // SW2 — обычный выстрел / удержание = заряд
-    if (joystick_held(BTN_SW2) && !player.chargeFiring)
-        player.chargeFrames++;
-
-    if (!joystick_held(BTN_SW2) && player.chargeFrames > 0) {
-        if (player.chargeFrames < CHARGE_TAP_FRAMES) {
-            player_bullet_fire(player.x + PLAYER_W / 2 - 1, (float)player.y);
-            audio_play(SFX_SHOOT);
+static void useBomb() {
+    if (fx.bombs==0) return;
+    fx.bombs--;
+    audio_play(SFX_EXPLOSION);
+    for (int i=0;i<MAX_ENEMIES;i++) {
+        if (!enemies[i].active) continue;
+        spawn_explosion(enemies[i].x+ENEMY_W(enemies[i].type)/2.0f,
+                        enemies[i].y+ENEMY_H(enemies[i].type)/2.0f,
+                        enemies[i].type==ETYPE_OCTOPUS?2:1);
+        if (enemies[i].hp==1) {
+            player.score+=ENEMY_SCORE(enemies[i].type)*(fx.timerBonusPts>0?2:1);
+            enemies[i].active=false;
         } else {
-            uint8_t pwr = (player.chargeFrames >= CHARGE_MAX_FRAMES) ? 1 : 0;
-            player.chargeBall.active = true;
-            player.chargeBall.x      = player.x + PLAYER_W / 2.0f;
-            player.chargeBall.y      = (float)player.y - 5;
-            player.chargeBall.radius = pwr ? CHARGE_BALL_MAX_R : CHARGE_BALL_MIN_R;
-            player.chargeBall.power  = pwr;
-            audio_play(SFX_CHARGE_FIRE);
+            enemies[i].hp--;
+            enemies[i].hitFlash=HIT_FLASH_FRAMES;
         }
-        player.chargeFrames = 0;
+    }
+}
+
+// ============================================================
+//  Управление
+// ============================================================
+static void update_input() {
+    int spd=PLAYER_SPEED*(nastyaMode?NASTYA_SPEED_MULT:1)*(fx.timerSpeedup>0?2:1);
+    player.x+=joystick_axis_x()*spd;
+    player.x=constrain(player.x,0.0f,(float)(SCR_W-PLAYER_W));
+
+    bool firing=joystick_held(BTN_SW1)||joystick_held(BTN_SW2);
+
+    // Автострельба при зажатой кнопке (не для лазера — лазер постоянный)
+    if (firing && !fx.hasLaser) {
+        uint8_t interval=fx.hasRapid?RAPID_FIRE_INTERVAL:AUTO_FIRE_INTERVAL;
+        if (fx.autoFireTimer==0){firePlayer();fx.autoFireTimer=interval;}
+        else fx.autoFireTimer--;
+    } else if (!firing) {
+        fx.autoFireTimer=0;
     }
 
-    // SW1 — обычный выстрел (тап)
-    if (joystick_just_pressed(BTN_SW1)) {
-        player_bullet_fire(player.x + PLAYER_W / 2 - 1, (float)player.y);
-        audio_play(SFX_SHOOT);
-    }
-
-    // SW4 — лазер
-    if (joystick_just_pressed(BTN_SW4) && player.laserTimer <= 0) {
-        player.laserTimer = LASER_DURATION_FRAMES;
-        audio_play(SFX_BOMB);
-    }
-
-    // SW3 — щит
-    if (joystick_just_pressed(BTN_SW3) && !player.shieldActive) {
-        player.shieldActive = true;
-        player.shieldTimer  = SHIELD_DURATION_FRAMES;
-        audio_play(SFX_EXTRA_LIFE);
-    }
-
-    // SW6 — пауза
+    if (joystick_just_pressed(BTN_SW3)) useBomb();
     if (joystick_just_pressed(BTN_SW6)) {
-        if (gameState == STATE_PLAYING) gameState = STATE_PAUSED;
-        else if (gameState == STATE_PAUSED) gameState = STATE_PLAYING;
-    }
-}
-
-static void update_player_timers() {
-    if (player.invTimer   > 0) player.invTimer--;
-    if (player.laserTimer > 0) player.laserTimer--;
-    if (player.shieldTimer > 0) {
-        player.shieldTimer--;
-        if (player.shieldTimer == 30) audio_play(SFX_SHIELD_END);
-        if (player.shieldTimer <= 0) player.shieldActive = false;
-    }
-
-    // Заряженный снаряд — движение + коллизии
-    if (player.chargeBall.active) {
-        player.chargeBall.y -= CHARGE_PROJ_SPEED;
-        if (player.chargeBall.y < GAME_TOP - 20) {
-            player.chargeBall.active = false;
-        } else {
-            // Коллизия с рядовыми врагами
-            for (int e = 0; e < MAX_ENEMIES; e++) {
-                if (!enemies[e].active) continue;
-                uint8_t ew, eh;
-                switch (enemies[e].type) {
-                    case ETYPE_STINGER: ew=STINGER_W; eh=STINGER_H; break;
-                    case ETYPE_HEAVY:   ew=HEAVY_W;   eh=HEAVY_H;   break;
-                    default:            ew=CRASHER_W; eh=CRASHER_H; break;
-                }
-                float bx = player.chargeBall.x - player.chargeBall.radius;
-                float by = player.chargeBall.y - player.chargeBall.radius;
-                uint8_t br = player.chargeBall.radius * 2;
-                if (aabb_hit(bx, by, br, br, enemies[e].x, enemies[e].y, ew, eh)) {
-                    uint8_t dmg = player.chargeBall.power ? CHARGE_FULL_DAMAGE : CHARGE_BASE_DAMAGE;
-                    enemies[e].hp     -= dmg;
-                    enemies[e].hitFlash = HIT_FLASH_FRAMES;
-                    if (enemies[e].hp <= 0) {
-                        player.score += (enemies[e].type == ETYPE_STINGER) ? SCORE_STINGER :
-                                        (enemies[e].type == ETYPE_HEAVY)   ? SCORE_HEAVY : SCORE_CRASHER;
-                        spawn_explosion(enemies[e].x + ew/2, enemies[e].y + eh/2, 1);
-                        enemies[e].active = false;
-                    }
-                    player.chargeBall.active = false;
-                    audio_play(SFX_ENEMY_HIT);
-                    break;
-                }
-            }
-            // Коллизия заряда с боссом — через level1
-            if (player.chargeBall.active)
-                level1_check_charge(player.chargeBall.x, player.chargeBall.y,
-                                    player.chargeBall.radius,
-                                    player.chargeBall.power ? CHARGE_FULL_DAMAGE : CHARGE_BASE_DAMAGE);
-        }
-    }
-
-    // Лазер — урон рядовым врагам
-    if (player.laserTimer > 0) {
-        float lx = player.x + PLAYER_W / 2 - LASER_WIDTH_MAX / 2;
-        for (int e = 0; e < MAX_ENEMIES; e++) {
-            if (!enemies[e].active) continue;
-            uint8_t ew, eh;
-            switch (enemies[e].type) {
-                case ETYPE_STINGER: ew=STINGER_W; eh=STINGER_H; break;
-                case ETYPE_HEAVY:   ew=HEAVY_W;   eh=HEAVY_H;   break;
-                default:            ew=CRASHER_W; eh=CRASHER_H; break;
-            }
-            if (aabb_hit(lx, (float)GAME_TOP, LASER_WIDTH_MAX,
-                         (uint8_t)(player.y - GAME_TOP),
-                         enemies[e].x, enemies[e].y, ew, eh)) {
-                if (frameCount % 5 == 0) {
-                    enemies[e].hp--;
-                    enemies[e].hitFlash = HIT_FLASH_FRAMES;
-                    if (enemies[e].hp <= 0) {
-                        player.score += (enemies[e].type == ETYPE_STINGER) ? SCORE_STINGER :
-                                        (enemies[e].type == ETYPE_HEAVY)   ? SCORE_HEAVY : SCORE_CRASHER;
-                        spawn_explosion(enemies[e].x + ew/2, enemies[e].y + eh/2, 1);
-                        enemies[e].active = false;
-                    }
-                }
-            }
-        }
-        // Лазер → урон боссу через level1
-        level1_check_laser(lx, (float)GAME_TOP, LASER_WIDTH_MAX,
-                           (uint8_t)(player.y - GAME_TOP));
+        if (gameState==STATE_PLAYING) gameState=STATE_PAUSED;
+        else if (gameState==STATE_PAUSED) gameState=STATE_PLAYING;
     }
 }
 
 // ============================================================
-//  Пауза
+//  game_init
 // ============================================================
-static void update_pause() {
-    int nav = joystick_axis_y();
-    static unsigned long lastNav = 0;
-    if (millis() - lastNav > 200 && nav != 0) {
-        pauseSettingSel = constrain(pauseSettingSel + nav, 0, 2);
-        lastNav = millis();
+void game_init() {
+    memset(enemies,0,sizeof(enemies));
+    memset(pBullets,0,sizeof(pBullets));
+    memset(eBullets,0,sizeof(eBullets));
+    memset(explosions,0,sizeof(explosions));
+    memset(powerups,0,sizeof(powerups));
+    memset(&fx,0,sizeof(fx));
+    memset(lastDiver,255,sizeof(lastDiver));
+    memset(grpHasDiver,0,sizeof(grpHasDiver));
+    memset(grpNextIdx,0,sizeof(grpNextIdx));
+    killsSinceWeapon=0; killsSinceAny=0; weaponDropped=false;
+
+    player.x=(SCR_W-PLAYER_W)/2.0f;
+    player.y=GAME_BOT-PLAYER_H-2;
+    player.lives=PLAYER_LIVES;
+    player.score=0;
+    player.hiScore=sdcard_ready()?sdcard_load_hiscore():0;
+    player.invTimer=0;
+    nastyaMode=false; pauseSel=0;
+
+    for (int i=0;i<STAR_COUNT;i++) {
+        stars[i].x=random(0,SCR_W); stars[i].y=random(GAME_TOP,GAME_BOT);
+        stars[i].spd=(i%3==0)?2:1;
+        uint8_t b=80+random(0,80);
+        stars[i].col=fb.color565(b,b,b);
     }
-    int adj = joystick_axis_x();
-    static unsigned long lastAdj = 0;
-    if (millis() - lastAdj > 100 && adj != 0) {
-        if (pauseSettingSel == 0)
-            audio_set_volume(constrain(audio_get_volume() + adj * SETTINGS_STEP, 0, 255));
-        else if (pauseSettingSel == 1)
-            display_brightness(constrain(display_get_brightness() + adj * SETTINGS_STEP, 0, 255));
-        lastAdj = millis();
+    gameState=STATE_PLAYING; frameCount=0;
+    level1_init();
+}
+
+static void update_explosions() {
+    for (int i=0;i<MAX_EXPLOSIONS;i++) {
+        if (!explosions[i].active) continue;
+        if (explosions[i].timer>0){explosions[i].timer--;continue;}
+        explosions[i].frame++; explosions[i].timer=2;
+        if (explosions[i].frame>=6) explosions[i].active=false;
     }
-    if (joystick_just_pressed(BTN_SW1)) nastyaMode = !nastyaMode;
-    if (joystick_just_pressed(BTN_SW6)) gameState = STATE_PLAYING;
 }
 
 // ============================================================
 //  game_update
 // ============================================================
 void game_update() {
-    if (gameState == STATE_PAUSED) { update_pause(); return; }
-
-    if (gameState == STATE_PLAYER_DEAD) {
-        frameCount++;
-        if (frameCount % 90 == 0) {
-            player.x = (SCR_W - PLAYER_W) / 2.0f;
-            player.y = GAME_BOT - PLAYER_H - 2;
-            player.invTimer = PLAYER_INV_FRAMES;
-            gameState = STATE_PLAYING;
+    if (gameState==STATE_PAUSED) {
+        int nav=joystick_axis_y();
+        static uint32_t lastNav=0;
+        if (millis()-lastNav>200&&nav!=0){pauseSel=constrain(pauseSel+nav,0,2);lastNav=millis();}
+        int adj=joystick_axis_x();
+        static uint32_t lastAdj=0;
+        if (millis()-lastAdj>100&&adj!=0){
+            if(pauseSel==0)audio_set_volume(constrain(audio_get_volume()+adj*SETTINGS_STEP,0,255));
+            else if(pauseSel==1)display_brightness(constrain(display_get_brightness()+adj*SETTINGS_STEP,0,255));
+            lastAdj=millis();
         }
-        update_explosions();
-        return;
+        if(joystick_just_pressed(BTN_SW1))nastyaMode=!nastyaMode;
+        if(joystick_just_pressed(BTN_SW6))gameState=STATE_PLAYING;
+        update_explosions(); return;
     }
-
-    if (gameState == STATE_GAME_OVER || gameState == STATE_STAGE_CLEAR) {
+    if (gameState==STATE_PLAYER_DEAD) {
+        frameCount++;
+        if (frameCount%90==0) {
+            player.x=(SCR_W-PLAYER_W)/2.0f; player.y=GAME_BOT-PLAYER_H-2;
+            player.invTimer=PLAYER_INV_FRAMES; gameState=STATE_PLAYING;
+        }
+        update_explosions(); return;
+    }
+    if (gameState==STATE_GAME_OVER||gameState==STATE_STAGE_CLEAR) {
         if (joystick_just_pressed(BTN_SW6)) game_init();
-        update_explosions();
-        return;
+        update_explosions(); return;
     }
 
-    // ── STATE_PLAYING ─────────────────────────────────────
     frameCount++;
+    update_input();
+    if (player.invTimer>0) player.invTimer--;
+    if (fx.timerBonusPts>0) fx.timerBonusPts--;
+    if (fx.timerSpeedup>0)  fx.timerSpeedup--;
+    update_laser();
 
-    update_player_input();
-    update_player_timers();
-
-    // Скрипт уровня (волны + босс + его коллизии с пулями)
     level1_update(frameCount);
+    level1_check_player_bullets();
+    stinger_precompute();
 
-    // Рядовые враги
-    for (int i = 0; i < MAX_ENEMIES; i++) {
+    // Враги
+    for (int i=0;i<MAX_ENEMIES;i++) {
         if (!enemies[i].active) continue;
-        if (enemies[i].hitFlash > 0) enemies[i].hitFlash--;
-        update_enemy_movement(enemies[i]);
-        update_enemy_shoot(enemies[i]);
-        if (enemies[i].y > GAME_BOT + 10) enemies[i].active = false;
+        if (enemies[i].hitFlash>0) enemies[i].hitFlash--;
+        switch(enemies[i].type) {
+            case ETYPE_A_STINGER: update_stinger(enemies[i]); break;
+            case ETYPE_STRIDER:   update_strider(enemies[i]); break;
+            case ETYPE_OCTOPUS:   update_octopus(enemies[i]); break;
+        }
+        update_shoot(enemies[i]);
+        if (enemies[i].y>GAME_BOT+10) enemies[i].active=false;
     }
 
-    // Пули
-    update_bullets();
+    // Пули игрока
+    for (int i=0;i<MAX_P_BULLETS;i++) {
+        if (!pBullets[i].active) continue;
+        pBullets[i].x+=pBullets[i].vx;
+        pBullets[i].y+=pBullets[i].vy;
+        // Анимация crossed
+        if (pBullets[i].isCrossed) {
+            pBullets[i].frame=(pBullets[i].frame+1)%CROSSED_FRAMES;
+        }
+        if (pBullets[i].y<GAME_TOP-10||pBullets[i].x<-5||pBullets[i].x>SCR_W+5)
+            pBullets[i].active=false;
+    }
 
-    // Коллизии пуль игрока с рядовыми врагами
-    check_bullet_enemy_collisions();
-    // Коллизии пуль игрока с боссом — в level1_update через level1_check_player_bullets
-    level1_check_player_bullets();
+    // Пули врагов
+    for (int i=0;i<MAX_E_BULLETS;i++) {
+        if (!eBullets[i].active) continue;
+        eBullets[i].x+=eBullets[i].vx;
+        eBullets[i].y+=eBullets[i].vy;
+        if (eBullets[i].y>GAME_BOT+10||eBullets[i].y<GAME_TOP-10||
+            eBullets[i].x<-10||eBullets[i].x>SCR_W+10)
+            eBullets[i].active=false;
+    }
 
-    // Попадания во игрока от рядовых врагов
-    check_player_hit_by_enemies();
+    // Бонусы
+    for (int i=0;i<MAX_POWERUPS;i++) {
+        if (!powerups[i].active) continue;
+        powerups[i].y+=POWERUP_SPEED;
+        if (powerups[i].y>GAME_BOT+10) powerups[i].active=false;
+    }
 
-    // Взрывы
-    update_explosions();
+    // Коллизии: пули vs враги
+    for (int b=0;b<MAX_P_BULLETS;b++) {
+        if (!pBullets[b].active) continue;
+        uint8_t bw = pBullets[b].isCrossed ? 16 : 2;
+        uint8_t bh = pBullets[b].isCrossed ? 16 : 8;
+        for (int e=0;e<MAX_ENEMIES;e++) {
+            if (!enemies[e].active) continue;
+            if (aabb_hit(pBullets[b].x,pBullets[b].y,bw,bh,
+                         enemies[e].x,enemies[e].y,ENEMY_W(enemies[e].type),ENEMY_H(enemies[e].type))) {
+                hit_enemy(e,1);
+                if (!pBullets[b].isCrossed) pBullets[b].active=false;
+                break;
+            }
+        }
+    }
+
+    // Коллизии: враги vs игрок
+    if (player.invTimer==0&&!nastyaMode) {
+        float px=player.x, py=(float)player.y;
+        for (int i=0;i<MAX_E_BULLETS;i++) {
+            if (!eBullets[i].active) continue;
+            if (aabb_hit(eBullets[i].x,eBullets[i].y,4,6,px,py,PLAYER_W,PLAYER_H)) {
+                eBullets[i].active=false; player_take_hit(); break;
+            }
+        }
+        for (int i=0;i<MAX_ENEMIES;i++) {
+            if (!enemies[i].active||enemies[i].type!=ETYPE_A_STINGER||
+                enemies[i].stingState!=STING_DIVING) continue;
+            if (aabb_hit(enemies[i].x,enemies[i].y,ENEMY_W(ETYPE_A_STINGER),ENEMY_H(ETYPE_A_STINGER),
+                         px,py,PLAYER_W,PLAYER_H)) {
+                spawn_explosion(enemies[i].x+12,enemies[i].y+12,0);
+                enemies[i].active=false; player_take_hit(); break;
+            }
+        }
+    }
+
+    // Подбор бонусов
+    for (int i=0;i<MAX_POWERUPS;i++) {
+        if (!powerups[i].active) continue;
+        if (aabb_hit(powerups[i].x,powerups[i].y,PU_W(powerups[i].type),PU_H(powerups[i].type),
+                     player.x,(float)player.y,PLAYER_W,PLAYER_H)) {
+            applyPU(powerups[i].type); powerups[i].active=false;
+        }
+    }
 
     // Звёзды
-    for (int i = 0; i < STAR_COUNT; i++) {
-        stars[i].y += stars[i].speed;
-        if (stars[i].y >= GAME_BOT) {
-            stars[i].y = GAME_TOP;
-            stars[i].x = random(0, SCR_W);
-        }
+    for (int i=0;i<STAR_COUNT;i++) {
+        stars[i].y+=stars[i].spd;
+        if (stars[i].y>=GAME_BOT){stars[i].y=GAME_TOP;stars[i].x=random(0,SCR_W);}
     }
-}
-
-// ============================================================
-//  Рендер взрывов
-// ============================================================
-static void draw_explosions() {
-    for (int i = 0; i < MAX_EXPLOSIONS; i++) {
-        if (!explosions[i].active) continue;
-        int16_t ex = (int16_t)explosions[i].x;
-        int16_t ey = (int16_t)explosions[i].y;
-        switch (explosions[i].size) {
-            case 0:
-                drawSpriteToFB(SPR_EXPL_S, SPR_EXPL_S_W, SPR_EXPL_S_H,
-                               ex - SPR_EXPL_S_W/2, ey - SPR_EXPL_S_H/2, PAL_EXPL_S);
-                break;
-            case 1:
-                drawSpriteToFB(SPR_EXPL_M, SPR_EXPL_M_W, SPR_EXPL_M_H,
-                               ex - SPR_EXPL_M_W/2, ey - SPR_EXPL_M_H/2, PAL_EXPL_M);
-                break;
-            case 2:
-                drawSpriteToFB(SPR_EXPL_L, SPR_EXPL_L_W, SPR_EXPL_L_H,
-                               ex - SPR_EXPL_L_W/2, ey - SPR_EXPL_L_H/2, PAL_EXPL_L);
-                break;
-        }
-    }
-}
-
-// ============================================================
-//  HUD
-// ============================================================
-static void draw_hud() {
-    fb.setTextDatum(TL_DATUM);
-    fb.setTextColor(COL_WHITE);
-    fb.setTextSize(1);
-    fb.drawNumber(player.score,   4, 4);
-    fb.setTextDatum(TR_DATUM);
-    fb.setTextColor(COL_GOLD);
-    fb.drawNumber(player.hiScore, SCR_W - 4, 4);
-    for (int i = 0; i < player.lives; i++)
-        spr_life_icon(4 + i * 12, GAME_BOT + 4);
-    if (player.shieldActive) {
-        uint8_t pct = (uint8_t)(player.shieldTimer * 60 / SHIELD_DURATION_FRAMES);
-        pct = constrain(pct, 0, 60);
-        fb.drawFastHLine(SCR_W/2 - 30, GAME_BOT + 10, 60, COL_DKGRAY);
-        fb.drawFastHLine(SCR_W/2 - 30, GAME_BOT + 10, pct, COL_CYAN);
-    }
-    if (nastyaMode) {
-        fb.setTextDatum(MC_DATUM);
-        fb.setTextColor(COL_GREEN);
-        fb.drawString("NASTYA", SCR_W/2, 10);
-    }
+    update_explosions();
 }
 
 // ============================================================
@@ -696,144 +663,116 @@ static void draw_hud() {
 // ============================================================
 void game_draw() {
     fb.fillSprite(COL_BLACK);
+    for (int i=0;i<STAR_COUNT;i++) spr_star(stars[i].x,stars[i].y,stars[i].col);
 
-    for (int i = 0; i < STAR_COUNT; i++)
-        spr_star(stars[i].x, stars[i].y, stars[i].color);
-
-    // Рядовые враги
-    for (int i = 0; i < MAX_ENEMIES; i++) {
+    // Враги
+    for (int i=0;i<MAX_ENEMIES;i++) {
         if (!enemies[i].active) continue;
-        int16_t ex = (int16_t)enemies[i].x;
-        int16_t ey = (int16_t)enemies[i].y;
-        bool flash = (enemies[i].hitFlash > 0 && (enemies[i].hitFlash % 2 == 0));
-        switch (enemies[i].type) {
-            case ETYPE_STINGER:
-                flash ? drawSpriteToFBWhite(SPRITE_BEE, SPRITE_BEE_W, SPRITE_BEE_H, ex, ey)
-                      : spr_bee(ex, ey, frameCount);
-                break;
-            case ETYPE_HEAVY:
-                flash ? drawSpriteToFBWhite(SPRITE_BOSS, SPRITE_BOSS_W, SPRITE_BOSS_H, ex, ey)
-                      : spr_boss(ex, ey, frameCount);
-                break;
-            case ETYPE_CRASHER:
-                flash ? drawSpriteToFBWhite(SPRITE_BUTTERFLY, SPRITE_BUTTERFLY_W, SPRITE_BUTTERFLY_H, ex, ey)
-                      : spr_butterfly(ex, ey, frameCount);
-                break;
-        }
+        bool flash=(enemies[i].hitFlash>0&&(enemies[i].hitFlash%2==0));
+        spr_enemy(enemies[i].type,(int)enemies[i].x,(int)enemies[i].y,frameCount,flash);
     }
-
-    // Босс — рисуется из level1
     level1_draw_boss();
 
+    // Бонусы
+    for (int i=0;i<MAX_POWERUPS;i++) {
+        if (!powerups[i].active) continue;
+        if (powerups[i].y>GAME_BOT-35&&(frameCount/4)%2==0) continue;
+        spr_powerup(powerups[i].type,(int)powerups[i].x,(int)powerups[i].y);
+    }
+
+    // Взрывы
+    for (int i=0;i<MAX_EXPLOSIONS;i++) {
+        if (!explosions[i].active) continue;
+        spr_explosion(explosions[i].x,explosions[i].y,explosions[i].frame,explosions[i].size);
+    }
+
+    // Лазер (рисуем до игрока чтобы корабль был поверх)
+    if (fx.hasLaser && fx.laserCooldown==0)
+        spr_laser((int)player.x, player.y, fx.laserFrame);
+
     // Пули игрока
-    for (int i = 0; i < MAX_P_BULLETS; i++) {
+    for (int i=0;i<MAX_P_BULLETS;i++) {
         if (!pBullets[i].active) continue;
-        spr_player_bullet((int)pBullets[i].x, (int)pBullets[i].y);
+        if (pBullets[i].isCrossed)
+            spr_crossed((int)pBullets[i].x-8,(int)pBullets[i].y-8, pBullets[i].frame);
+        else
+            spr_player_bullet((int)pBullets[i].x,(int)pBullets[i].y, fx.shotToggle);
     }
 
     // Пули врагов
-    for (int i = 0; i < MAX_E_BULLETS; i++) {
+    for (int i=0;i<MAX_E_BULLETS;i++) {
         if (!eBullets[i].active) continue;
-        int16_t bx = (int16_t)eBullets[i].x;
-        int16_t by = (int16_t)eBullets[i].y;
-        if (eBullets[i].type == 2 || eBullets[i].type == 3) {
-            fb.fillCircle(bx, by, 4, 0x07FF);
-            fb.fillCircle(bx, by, 2, 0xFFFF);
-        } else {
-            fb.fillRect(bx, by, 2, 7, 0xFD20);
-            fb.drawPixel(bx,     by, 0xFFFF);
-            fb.drawPixel(bx + 1, by, 0xFFFF);
-        }
-    }
-
-    // Заряженный снаряд
-    if (player.chargeBall.active) {
-        uint16_t col = player.chargeBall.power ? 0x07FF : 0x03EF;
-        fb.fillCircle((int)player.chargeBall.x, (int)player.chargeBall.y,
-                      player.chargeBall.radius, col);
-    }
-
-    // Индикатор заряда на носу
-    if (player.chargeFrames >= CHARGE_TAP_FRAMES) {
-        float t = (float)min((int)player.chargeFrames, CHARGE_MAX_FRAMES) / CHARGE_MAX_FRAMES;
-        uint8_t r = (uint8_t)(CHARGE_BALL_MIN_R + t * (CHARGE_BALL_MAX_R - CHARGE_BALL_MIN_R));
-        fb.fillCircle((int)(player.x + PLAYER_W / 2), (int)player.y - 3,
-                      r, t >= 1.0f ? 0x07FF : 0x03EF);
-    }
-
-    // Лазер игрока
-    if (player.laserTimer > 0) {
-        int16_t lx = (int16_t)(player.x + PLAYER_W / 2 - LASER_WIDTH_MAX / 2);
-        fb.fillRect(lx, GAME_TOP, LASER_WIDTH_MAX, player.y - GAME_TOP, 0x07FF);
-        fb.fillRect(lx + 2, GAME_TOP, LASER_WIDTH_MAX - 4, player.y - GAME_TOP, 0xFFFF);
+        int bx=(int)eBullets[i].x, by=(int)eBullets[i].y;
+        if (eBullets[i].type==2) {
+            fb.fillCircle(bx,by,5,0x780F);
+            fb.fillCircle(bx,by,3,0xF81F);
+            fb.fillCircle(bx,by,1,0xFFFF);
+        } else spr_enemy_bullet(bx,by);
     }
 
     // Игрок
-    if (!(player.invTimer > 0 && (frameCount / 5) % 2 == 0))
-        spr_player((int)player.x, player.y, false, frameCount);
+    if (!(player.invTimer>0&&(frameCount/5)%2==0))
+        spr_player((int)player.x,player.y,frameCount);
 
     // Щит
-    if (player.shieldActive) {
-        uint8_t grow = (uint8_t)constrain(
-            SHIELD_DURATION_FRAMES - player.shieldTimer, 0, SHIELD_GROW_FRAMES);
-        uint8_t r = (uint8_t)(SHIELD_RADIUS * grow / SHIELD_GROW_FRAMES);
-        if (r > 0)
-            fb.drawCircle((int)(player.x + PLAYER_W/2), (int)(player.y + PLAYER_H/2),
-                          r, 0x07FF);
+    if (fx.hasShield) {
+        fb.drawCircle((int)(player.x+PLAYER_W/2),(int)(player.y+PLAYER_H/2),22,0x07FF);
+        fb.drawCircle((int)(player.x+PLAYER_W/2),(int)(player.y+PLAYER_H/2),20,0x03EF);
     }
 
-    draw_explosions();
-    draw_hud();
+    // HUD
+    fb.setTextSize(1);
+    fb.setTextDatum(TL_DATUM); fb.setTextColor(COL_WHITE);
+    fb.drawNumber(player.score,4,4);
+    fb.setTextDatum(TR_DATUM); fb.setTextColor(COL_GOLD);
+    fb.drawNumber(player.hiScore,SCR_W-4,4);
+    for (int i=0;i<player.lives;i++) spr_life_icon(4+i*12,GAME_BOT+4);
+    for (int b=0;b<fx.bombs;b++) {
+        fb.fillCircle(6+b*10,GAME_BOT+14,4,0xFD20);
+        fb.fillCircle(6+b*10,GAME_BOT+14,2,0xFF00);
+    }
+    // Иконки активных бонусов
+    int ix=SCR_W-14;
+    auto ico=[&](bool c,uint16_t col){ if(c){fb.fillRect(ix,GAME_BOT+4,10,10,col);ix-=12;} };
+    ico(fx.has3way,   0xFD20);
+    ico(fx.hasLaser,  0x07FF);
+    ico(fx.hasCrossed,0xF81F);
+    ico(fx.hasRapid,  0x07E0);
+    ico(fx.hasShield, 0xFFFF);
+    ico(fx.timerBonusPts>0,0xF800);
+    ico(fx.timerSpeedup>0, 0xFFE0);
+    if (nastyaMode){fb.setTextDatum(MC_DATUM);fb.setTextColor(COL_GREEN);fb.drawString("NASTYA",SCR_W/2,10);}
 
-    // ── ОВЕРЛЕИ ──────────────────────────────────────────────
-    if (gameState == STATE_PAUSED) {
-        fb.fillRect(20, SCR_H/2 - 70, SCR_W - 40, 140, 0x1082);
-        fb.setTextDatum(MC_DATUM);
-        fb.setTextColor(COL_WHITE);
-        fb.setTextSize(1);
-        fb.drawString("PAUSE", SCR_W/2, SCR_H/2 - 55);
-        const char* labels[] = {"VOLUME", "BRIGHTNESS", "NASTYA MODE"};
-        int y0 = SCR_H/2 - 28;
-        for (int i = 0; i < 3; i++) {
-            uint16_t col = (i == pauseSettingSel) ? COL_YELLOW : COL_WHITE;
-            fb.setTextColor(col);
-            fb.setTextDatum(TL_DATUM);
-            fb.drawString(labels[i], 28, y0 + i * 26);
+    // Оверлеи
+    if (gameState==STATE_PAUSED) {
+        fb.fillRect(20,SCR_H/2-70,SCR_W-40,140,0x1082);
+        fb.setTextDatum(MC_DATUM);fb.setTextColor(COL_WHITE);fb.setTextSize(1);
+        fb.drawString("PAUSE",SCR_W/2,SCR_H/2-55);
+        const char* lbl[]={"VOLUME","BRIGHTNESS","NASTYA MODE"};
+        int y0=SCR_H/2-28;
+        for (int i=0;i<3;i++) {
+            fb.setTextColor(i==pauseSel?COL_YELLOW:COL_WHITE);
+            fb.setTextDatum(TL_DATUM);fb.drawString(lbl[i],28,y0+i*26);
             fb.setTextDatum(TR_DATUM);
-            if (i == 0)      fb.drawNumber(audio_get_volume(),      SCR_W - 28, y0 + i * 26);
-            else if (i == 1) fb.drawNumber(display_get_brightness(), SCR_W - 28, y0 + i * 26);
-            else {
-                fb.setTextColor(nastyaMode ? COL_GREEN : COL_LTGRAY);
-                fb.drawString(nastyaMode ? "ON" : "OFF", SCR_W - 28, y0 + i * 26);
-            }
+            if(i==0)fb.drawNumber(audio_get_volume(),SCR_W-28,y0+i*26);
+            else if(i==1)fb.drawNumber(display_get_brightness(),SCR_W-28,y0+i*26);
+            else{fb.setTextColor(nastyaMode?COL_GREEN:COL_LTGRAY);fb.drawString(nastyaMode?"ON":"OFF",SCR_W-28,y0+i*26);}
         }
-        fb.setTextColor(COL_LTGRAY);
-        fb.setTextDatum(MC_DATUM);
-        fb.drawString("SW1-NASTYA  SW6-RESUME", SCR_W/2, SCR_H/2 + 58);
+        fb.setTextColor(COL_LTGRAY);fb.setTextDatum(MC_DATUM);
+        fb.drawString("SW1=NASTYA SW3=BOMB SW6=GO",SCR_W/2,SCR_H/2+58);
     }
-
-    if (gameState == STATE_GAME_OVER) {
-        fb.setTextDatum(MC_DATUM);
-        fb.setTextColor(COL_RED);
-        fb.setTextSize(2);
-        fb.drawString("GAME OVER", SCR_W/2, SCR_H/2 - 20);
-        fb.setTextSize(1);
-        fb.setTextColor(COL_WHITE);
-        fb.drawNumber(player.score, SCR_W/2, SCR_H/2 + 10);
-        fb.setTextColor(COL_LTGRAY);
-        fb.drawString("SW6 - RESTART", SCR_W/2, SCR_H/2 + 35);
+    if (gameState==STATE_GAME_OVER) {
+        fb.setTextDatum(MC_DATUM);fb.setTextColor(COL_RED);fb.setTextSize(2);
+        fb.drawString("GAME OVER",SCR_W/2,SCR_H/2-20);
+        fb.setTextSize(1);fb.setTextColor(COL_WHITE);
+        fb.drawNumber(player.score,SCR_W/2,SCR_H/2+10);
+        fb.setTextColor(COL_LTGRAY);fb.drawString("SW6 - RESTART",SCR_W/2,SCR_H/2+35);
     }
-
-    if (gameState == STATE_STAGE_CLEAR) {
-        fb.setTextDatum(MC_DATUM);
-        fb.setTextColor(COL_GOLD);
-        fb.setTextSize(2);
-        fb.drawString("STAGE 1", SCR_W/2, SCR_H/2 - 30);
-        fb.drawString("CLEAR",   SCR_W/2, SCR_H/2);
-        fb.setTextSize(1);
-        fb.setTextColor(COL_WHITE);
-        fb.drawNumber(player.score, SCR_W/2, SCR_H/2 + 30);
-        fb.setTextColor(COL_LTGRAY);
-        fb.drawString("SW6 - RESTART", SCR_W/2, SCR_H/2 + 50);
+    if (gameState==STATE_STAGE_CLEAR) {
+        fb.setTextDatum(MC_DATUM);fb.setTextColor(COL_GOLD);fb.setTextSize(2);
+        fb.drawString("STAGE 1",SCR_W/2,SCR_H/2-30);fb.drawString("CLEAR",SCR_W/2,SCR_H/2);
+        fb.setTextSize(1);fb.setTextColor(COL_WHITE);
+        fb.drawNumber(player.score,SCR_W/2,SCR_H/2+30);
+        fb.setTextColor(COL_LTGRAY);fb.drawString("SW6 - RESTART",SCR_W/2,SCR_H/2+50);
     }
 }

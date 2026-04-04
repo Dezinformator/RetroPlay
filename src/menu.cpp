@@ -1,164 +1,264 @@
 #include <Arduino.h>
+#include <SD.h>
 #include "menu.h"
 #include "config.h"
 #include "joystick.h"
 #include "display.h"
 #include "audio.h"
+#include "sdcard.h"
 
-// Шрифты
-#include "a_stamper.h"      // для заголовка РЕТРО ПЛЕЙ
-#include "BubbleSans.h"            // для пунктов меню, настроек и т.д.
+#include "a_stamper.h"
+#include "BubbleSans.h"
 
-enum MenuState { BOOT_ANIMATION, MAIN_MENU, SETTINGS_MENU };
+// ============================================================
+//  menu.cpp — главное меню с двумя играми
+//
+//  Список игр:
+//    0 = SIRIUS   (Galaga-клон)
+//    1 = TETRIS
+//    2 = SETTINGS
+//
+//  Производительность:
+//    Пока активно меню — удаляем спрайт fb (освобождает 108KB).
+//    Загружаем menu_bg.raw в этот освободившийся буфер.
+//    Каждый кадр: один pushImage(весь экран) — мгновенно.
+//    При выходе из меню — пересоздаём спрайт для игры.
+// ============================================================
 
-static MenuState currentState = BOOT_ANIMATION;
-static int menuSelected = 0;
-static int settingsSelected = 0;
+static uint16_t* bgBuf   = nullptr;
+static bool      bgReady = false;
 
-const char* menuOptions[2]    = {"Сириус", "Настройки"};
-const char* settingLabels[2]  = {"Громкость:", "Яркость:"};
+// Загружаем raw-файл в bgBuf
+static bool loadBg() {
+    if (!sdcard_ready()) { Serial.println("[MENU] SD не готова"); return false; }
 
-static unsigned long animStart = 0;
-static const unsigned long ANIM_DURATION_MS = 3000;
+    File f = SD.open("/menu_bg.raw", FILE_READ);
+    if (!f) { Serial.println("[MENU] /menu_bg.raw не найден"); return false; }
+
+    size_t fileSize = f.size();
+    Serial.printf("[MENU] menu_bg.raw: %d bytes\n", fileSize);
+
+    // Освобождаем спрайт — берём его память под буфер
+    fb.deleteSprite();
+
+    bgBuf = (uint16_t*)malloc(fileSize);
+    if (!bgBuf) {
+        Serial.println("[MENU] malloc для bgBuf провалился, пробуем PSRAM");
+        bgBuf = (uint16_t*)ps_malloc(fileSize);
+    }
+    if (!bgBuf) {
+        Serial.println("[MENU] Нет памяти для bgBuf");
+        f.close();
+        fb.createSprite(SCR_W, SCR_H);
+        fb.setSwapBytes(true);
+        return false;
+    }
+
+    f.read((uint8_t*)bgBuf, fileSize);
+    f.close();
+
+    bgReady = true;
+    Serial.println("[MENU] Фон загружен в RAM — меню будет быстрым");
+    return true;
+}
+
+static void drawBg() {
+    if (bgReady && bgBuf) {
+        tft.pushImage(0, 0, SCR_W, SCR_H, bgBuf);
+    } else {
+        tft.fillScreen(tft.color565(15, 10, 35));
+    }
+}
+
+// ============================================================
+//  Состояние
+// ============================================================
+enum MenuState { MENU_BOOT, MENU_MAIN, MENU_SETTINGS };
+
+static MenuState state      = MENU_BOOT;
+static int       selected   = 0;     // 0=SIRIUS, 1=TETRIS, 2=SETTINGS
+static int       settingSel = 0;
+static uint32_t  bootStart  = 0;
+static uint32_t  frameNum   = 0;
+
+static const uint32_t BOOT_MS    = 2000;
+static const int      BLINK_RATE = 45;
+
+// Количество пунктов в главном меню (игры + настройки)
+#define MENU_ITEMS 4  // SIRIUS, TETRIS, CORGI DASH, SETTINGS
+
+// Выбранная игра для запуска
+static int launchGame = -1;  // 0=Sirius, 1=Tetris
+
+// Отслеживаем предыдущее состояние
+static int       prevSelected   = -1;
+static int       prevSettingSel = -1;
+static int       prevBlink      = -1;
+static MenuState prevState      = MENU_BOOT;
 
 void menu_init() {
     audio_set_volume(SETTINGS_VOL_DEFAULT);
     display_brightness(SETTINGS_BL_DEFAULT);
-
-    animStart = millis();
-    currentState = BOOT_ANIMATION;
-
-    Serial.println("[MENU] Анимация + шрифты");
+    state      = MENU_BOOT;
+    selected   = 0;
+    launchGame = -1;
+    bootStart  = millis();
+    frameNum   = 0;
+    prevSelected   = -1;
+    prevSettingSel = -1;
+    prevBlink      = -1;
+    prevState      = MENU_BOOT;
+    if (!bgReady) loadBg();
 }
 
+void menu_release() {
+    if (bgBuf) { free(bgBuf); bgBuf = nullptr; bgReady = false; }
+    fb.createSprite(SCR_W, SCR_H);
+    fb.setSwapBytes(true);
+    fb.fillSprite(0x0000);
+    Serial.println("[MENU] Спрайт пересоздан для игры");
+}
+
+// Возвращает true → нужно запустить игру
+// Используй menu_get_game() чтобы узнать какую именно
 bool menu_update() {
-    if (currentState == BOOT_ANIMATION) {
-        unsigned long elapsed = millis() - animStart;
-        if (elapsed >= ANIM_DURATION_MS) {
-            currentState = MAIN_MENU;
-        }
+    frameNum++;
+
+    if (state == MENU_BOOT) {
+        if (millis() - bootStart >= BOOT_MS) state = MENU_MAIN;
         return false;
     }
 
-    int axisNav = joystick_axis_y();
-    int axisAdj = joystick_axis_x();
-
-    // if (currentState == SETTINGS_MENU) {
-    //     axisNav = -axisNav;
-    //     axisAdj = -axisAdj;
-    // }
-
-    static unsigned long lastNav = 0;
-    if (millis() - lastNav > 200 && axisNav != 0) {
-        if (currentState == MAIN_MENU) {
-            menuSelected = constrain(menuSelected + axisNav, 0, 1);
-        } else {
-            settingsSelected = constrain(settingsSelected + axisNav, 0, 1);
-        }
+    static uint32_t lastNav = 0;
+    int nav = joystick_axis_y();
+    if (millis() - lastNav > 200 && nav != 0) {
+        if (state == MENU_MAIN)
+            selected   = constrain(selected + nav, 0, MENU_ITEMS - 1);
+        else
+            settingSel = constrain(settingSel + nav, 0, 1);
         lastNav = millis();
     }
 
-    static unsigned long lastAdj = 0;
-    if (currentState == SETTINGS_MENU && millis() - lastAdj > 100 && axisAdj != 0) {
-        if (settingsSelected == 0) {
-            int cur = audio_get_volume();
-            int newv = constrain(cur + axisAdj * SETTINGS_STEP, 0, 255);
-            if (newv != cur) audio_set_volume(newv);
+    static uint32_t lastAdj = 0;
+    if (state == MENU_SETTINGS && millis() - lastAdj > 100) {
+        int adj = joystick_axis_x();
+        if (adj != 0) {
+            if (settingSel == 0)
+                audio_set_volume(constrain(audio_get_volume() + adj * SETTINGS_STEP, 0, 255));
+            else
+                display_brightness(constrain(display_get_brightness() + adj * SETTINGS_STEP, 0, 255));
+            lastAdj = millis();
+        }
+    }
+
+    if (joystick_just_pressed(BTN_SW6)) {
+        if (state == MENU_MAIN) {
+            if (selected == 0) {
+                // Запуск SIRIUS
+                launchGame = 0;
+                return true;
+            } else if (selected == 1) {
+                // Запуск TETRIS
+                launchGame = 1;
+                return true;
+            } else if (selected == 2) {
+                // Запуск CORGI DASH
+                launchGame = 2;
+                return true;
+            } else {
+                // SETTINGS
+                state = MENU_SETTINGS;
+                settingSel = 0;
+            }
         } else {
-            int cur = display_get_brightness();
-            int newb = constrain(cur + axisAdj * SETTINGS_STEP, 0, 255);
-            if (newb != cur) display_brightness(newb);
-        }
-        lastAdj = millis();
-    }
-
-    if (currentState == MAIN_MENU && joystick_just_pressed(BTN_SW6)) {
-        if (menuSelected == 0) return true;
-        currentState = SETTINGS_MENU;
-        settingsSelected = 0;
-    }
-
-    if (currentState == SETTINGS_MENU) {
-        if (joystick_just_pressed(BTN_SW1) || joystick_just_pressed(BTN_SW2) ||
-            joystick_just_pressed(BTN_SW3) || joystick_just_pressed(BTN_SW4) ||
-            joystick_just_pressed(BTN_SW5)) {
-            currentState = MAIN_MENU;
+            state = MENU_MAIN;
         }
     }
+
+    // Любая кнопка K845037 — выход из настроек
+    if (state == MENU_SETTINGS &&
+        (joystick_just_pressed(BTN_SW1) || joystick_just_pressed(BTN_SW2) ||
+         joystick_just_pressed(BTN_SW3) || joystick_just_pressed(BTN_SW4)))
+        state = MENU_MAIN;
 
     return false;
 }
 
+// Какую игру запускать: 0=Sirius, 1=Tetris
+int menu_get_game() {
+    return launchGame;
+}
+
 void menu_draw() {
-    if (currentState == BOOT_ANIMATION) {
-        unsigned long elapsed = millis() - animStart;
-        if (elapsed > ANIM_DURATION_MS) elapsed = ANIM_DURATION_MS;
-
-        float t = (float)elapsed / ANIM_DURATION_MS;
-
-        uint8_t bgVal  = (uint8_t)(255 * (1.0f - t));
-        uint8_t txtVal = (uint8_t)(255 * t);
-
-        uint16_t bgColor   = tft.color565(bgVal, bgVal, bgVal);
-        uint16_t textColor = tft.color565(txtVal, txtVal, txtVal);
-
-        fb.fillSprite(bgColor);
-
-        fb.loadFont(a_stamper);
-
-        fb.setTextDatum(MC_DATUM);
-        fb.setTextColor(textColor);
-
-        fb.drawString("РЕТРО", SCR_W / 2, 80);
-        fb.drawString("ПЛЕЙ",  SCR_W / 2, 135);
-
-        fb.unloadFont();
+    if (state == MENU_BOOT) {
+        if (prevState != MENU_BOOT) return;
+        drawBg();
+        prevState = MENU_BOOT;
+        return;
     }
-    else {
-        fb.fillSprite(COL_BLACK);
 
-        // Заголовок главного меню — жирный/курсивный 24pt
-        fb.loadFont(a_stamper);
-        fb.setTextDatum(MC_DATUM);
-        fb.setTextColor(COL_WHITE);
+    int blink = ((frameNum / BLINK_RATE) % 2);
 
-        fb.drawString("РЕТРО", SCR_W / 2, 80);
-        fb.drawString("ПЛЕЙ",  SCR_W / 2, 135);
+    bool needRedraw = (state       != prevState)      ||
+                      (selected    != prevSelected)   ||
+                      (settingSel  != prevSettingSel) ||
+                      (blink       != prevBlink);
 
-        fb.unloadFont();
+    if (!needRedraw) return;
 
-        // Остальной текст — 14pt
-        fb.loadFont(BubbleSans);
-        fb.setTextDatum(MC_DATUM);
+    prevState      = state;
+    prevSelected   = selected;
+    prevSettingSel = settingSel;
+    prevBlink      = blink;
 
-        if (currentState == MAIN_MENU) {
-            for (int i = 0; i < 2; i++) {
-                uint16_t col = (i == menuSelected) ? COL_YELLOW : COL_WHITE;
-                fb.setTextColor(col);
-                int y = 210 + i * 50;
-                fb.drawString(menuOptions[i], SCR_W / 2, y);
+    drawBg();
+
+    bool blinkOn = (blink == 0);
+
+    if (state == MENU_MAIN) {
+        // Пункты меню: SIRIUS, TETRIS, CORGI DASH, SETTINGS
+        // Позиции Y подобраны под фон menu_bg.raw
+        struct { const char* name; int y; bool useStamper; } items[] = {
+            { "SIRIUS",     210, true  },
+            { "TETRIS",     235, false },
+            { "CORGI DASH", 260, false },
+            { "SETTINGS",   285, false },
+        };
+
+        for (int i = 0; i < MENU_ITEMS; i++) {
+            bool isSelected = (i == selected);
+            uint16_t col = isSelected ? (blinkOn ? TFT_YELLOW : TFT_BLACK) : TFT_WHITE;
+
+            if (items[i].useStamper) {
+                tft.loadFont(a_stamper);
+            } else {
+                tft.loadFont(BubbleSans);
             }
-        }
-        else {  // SETTINGS_MENU
-            fb.setTextDatum(MC_DATUM);
-            fb.drawString("НАСТРОЙКИ", SCR_W / 2, 60);
-
-            fb.setTextDatum(TL_DATUM);
-            for (int i = 0; i < 2; i++) {
-                uint16_t col = (i == settingsSelected) ? COL_YELLOW : COL_WHITE;
-                fb.setTextColor(col);
-                int y = 140 + i * 55;
-                fb.drawString(settingLabels[i], 35, y);
-
-                String val = String(i == 0 ? audio_get_volume() : display_get_brightness());
-                fb.drawString(val, 150, y);
-            }
-
-            fb.setTextColor(COL_LTGRAY);
-            fb.setTextDatum(MC_DATUM);
-            fb.drawString("Ретро Плей v1.1)", SCR_W / 2, 285);
+            tft.setTextDatum(MC_DATUM);
+            tft.setTextColor(col);
+            tft.drawString(items[i].name, SCR_W / 2, items[i].y);
+            tft.unloadFont();
         }
 
-        fb.unloadFont();
+    } else {
+        // Экран настроек
+        tft.loadFont(BubbleSans);
+        tft.setTextDatum(MC_DATUM);
+        tft.setTextColor(TFT_WHITE);
+        tft.drawString("SETTINGS", SCR_W / 2, 220);
+
+        const char* labels[] = { "VOLUME", "BRIGHTNESS" };
+        int vals[] = { audio_get_volume(), display_get_brightness() };
+        for (int i = 0; i < 2; i++) {
+            tft.setTextColor(i == settingSel ? (blinkOn ? TFT_YELLOW : TFT_BLACK) : TFT_WHITE);
+            tft.setTextDatum(TL_DATUM);
+            tft.drawString(labels[i], 18, 252 + i * 30);
+            tft.setTextDatum(TR_DATUM);
+            tft.drawNumber(vals[i], SCR_W - 18, 252 + i * 30);
+        }
+        tft.setTextColor(TFT_LIGHTGREY);
+        tft.setTextDatum(MC_DATUM);
+        tft.drawString("SW6 - BACK", SCR_W / 2, 310);
+        tft.unloadFont();
     }
 }
