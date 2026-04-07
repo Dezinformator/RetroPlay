@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <SD.h>
 #include "tetris.h"
+#include "tetris_config.h"  // константы игры
+#include "tetris_audio.h"
 #include "display.h"
 #include "joystick.h"
 #include "sdcard.h"
@@ -124,6 +126,10 @@ static bool     fullRedraw; // принудительная полная пер�
 static uint16_t* bgBuf   = nullptr;
 static bool      bgReady = false;
 
+// Счётчики свечения диодов
+static int8_t gdiodeGlow = 0;
+static int8_t rdiodeGlow = 0;
+
 // ===== ЗАГРУЗКА ФОНА (как в меню) =====
 static bool loadBg() {
     if (!sdcard_ready()) return false;
@@ -132,7 +138,42 @@ static bool loadBg() {
         Serial.println("[TETRIS] /tetris_bg.raw не найден");
         return false;
     }
-    size_t sz = f.size();
+    
+    // Проверяем размер файла
+    size_t fileSize = f.size();
+    if (fileSize < 4) {
+        Serial.println("[TETRIS] Файл слишком маленький");
+        f.close();
+        return false;
+    }
+    
+    // Читаем заголовок RAW файла (width, height по 2 байта, little-endian)
+    uint8_t header[4];
+    if (f.read(header, 4) != 4) {
+        Serial.println("[TETRIS] Ошибка чтения заголовка");
+        f.close();
+        return false;
+    }
+    
+    uint16_t w = header[0] | (header[1] << 8);
+    uint16_t h = header[2] | (header[3] << 8);
+    
+    // Проверяем разумность размеров (максимум 320x320)
+    if (w == 0 || h == 0 || w > 320 || h > 320) {
+        Serial.printf("[TETRIS] Неверный размер: %dx%d\n", w, h);
+        f.close();
+        return false;
+    }
+    
+    size_t sz = w * h * 2;  // размер пикселей в байтах (RGB565)
+    
+    // Проверяем что размер файла соответствует ожидаемому
+    if (fileSize != sz + 4) {
+        Serial.printf("[TETRIS] Размер файла не соответствует: ожидалось %d, получено %d\n", 
+                      sz + 4, fileSize);
+        f.close();
+        return false;
+    }
 
     // Удаляем спрайт — освобождаем 108KB (как в меню)
     fb.deleteSprite();
@@ -148,10 +189,21 @@ static bool loadBg() {
         return false;
     }
 
-    f.read((uint8_t*)bgBuf, sz);
+    // Читаем пиксели
+    size_t bytesRead = f.read((uint8_t*)bgBuf, sz);
     f.close();
+    
+    if (bytesRead != sz) {
+        Serial.printf("[TETRIS] Прочитано %d байт, ожидалось %d\n", bytesRead, sz);
+        free(bgBuf);
+        bgBuf = nullptr;
+        fb.createSprite(SCR_W, SCR_H);
+        fb.setSwapBytes(true);
+        return false;
+    }
+    
     bgReady = true;
-    Serial.printf("[TETRIS] Фон загружен: %d байт\n", sz);
+    Serial.printf("[TETRIS] Фон загружен: %dx%d, %d байт\n", w, h, sz);
     // Спрайт НЕ пересоздаём — рисуем напрямую в tft
     return true;
 }
@@ -224,7 +276,11 @@ static void addScore(int8_t lines) {
     static const uint16_t pts[5] = {0, 100, 300, 500, 800};
     if (lines >= 1 && lines <= 4) score += (uint32_t)pts[lines] * level;
     linesCleared += lines;
-    level = min((uint16_t)15, (uint16_t)(linesCleared / 10 + 1));
+    uint16_t newLevel = min((uint16_t)15, (uint16_t)(linesCleared / 10 + 1));
+    if (newLevel > level) {
+        tetris_audio_play(TETRIS_SFX_LEVEL_UP);  // звук повышения уровня
+    }
+    level = newLevel;
 }
 
 // Позиция призрака
@@ -246,6 +302,7 @@ static void spawnPiece() {
 
     if (!canPlace(curType, curRot, curCol, curRow)) {
         tetState = TET_GAMEOVER;
+        tetris_audio_play(TETRIS_SFX_GAME_OVER);  // звук проигрыша
         if (score > hiScore) { hiScore = score; sdcard_save_hiscore(hiScore); }
     }
     fullRedraw = true; // новая фигура → полная перерисовка
@@ -268,6 +325,13 @@ void tetris_init() {
     prevType = -1;
     prevGhostRow = -1;
     spawnPiece();
+    
+    // Обнуление счётчиков свечения диодов
+    gdiodeGlow = 0;
+    rdiodeGlow = 0;
+    
+    // Инициализация звуковой системы игры
+    tetris_audio_init();
 }
 
 void tetris_release() {
@@ -283,6 +347,10 @@ bool tetris_finished() { return tetState == TET_DONE; }
 
 // ===== UPDATE =====
 void tetris_update() {
+    // Декремент счётчиков свечения диодов (каждый кадр!)
+    if (gdiodeGlow > 0) gdiodeGlow--;
+    if (rdiodeGlow > 0) rdiodeGlow--;
+    
     if (tetState == TET_GAMEOVER) {
         if (joystick_just_pressed(BTN_SW6) || joystick_just_pressed(BTN_SW2))
             tetState = TET_DONE;
@@ -313,6 +381,7 @@ void tetris_update() {
         if (now - lastMoveTime > 120) {
             if (canPlace(curType, curRot, curCol + ax, curRow)) {
                 curCol += ax; lockTimer = 0;
+                tetris_audio_play(TETRIS_SFX_MOVE);
             }
             lastMoveTime = now;
         }
@@ -321,9 +390,9 @@ void tetris_update() {
     // Поворот
     if (joystick_just_pressed(BTN_SW2)) {
         int8_t nr = (curRot + 1) % 4;
-        if      (canPlace(curType, nr, curCol,     curRow)) { curRot = nr; }
-        else if (canPlace(curType, nr, curCol - 1, curRow)) { curRot = nr; curCol--; }
-        else if (canPlace(curType, nr, curCol + 1, curRow)) { curRot = nr; curCol++; }
+        if      (canPlace(curType, nr, curCol,     curRow)) { curRot = nr; tetris_audio_play(TETRIS_SFX_ROTATE); rdiodeGlow = TET_DIODE_GLOW_FRAMES; }
+        else if (canPlace(curType, nr, curCol - 1, curRow)) { curRot = nr; curCol--; tetris_audio_play(TETRIS_SFX_ROTATE); rdiodeGlow = TET_DIODE_GLOW_FRAMES; }
+        else if (canPlace(curType, nr, curCol + 1, curRow)) { curRot = nr; curCol++; tetris_audio_play(TETRIS_SFX_ROTATE); rdiodeGlow = TET_DIODE_GLOW_FRAMES; }
         lockTimer = 0;
     }
 
@@ -340,9 +409,25 @@ void tetris_update() {
     // Фиксация
     if (lockActive && ++lockTimer >= TET_LOCK_DELAY_FRAMES) {
         lockPiece();
-        addScore(clearLines());
+        tetris_audio_play(TETRIS_SFX_DROP);  // звук падения фигуры
+        
+        int8_t clearedLines = clearLines();
+        if (clearedLines > 0) {
+            gdiodeGlow = TET_DIODE_GLOW_FRAMES;  // включаем зелёный диод
+            // Звук зависит от количества линий
+            if (clearedLines == 4) {
+                tetris_audio_play(TETRIS_SFX_TETRIS);  // 4 линии — Тетрис!
+            } else {
+                tetris_audio_play(TETRIS_SFX_LINE_CLEAR);  // 1-3 линии
+            }
+        }
+        
+        addScore(clearedLines);
         spawnPiece(); // внутри устанавливает fullRedraw = true
     }
+    
+    // Генерация звуковых семплов для I2S (вызывать каждый кадр)
+    tetris_audio_update();
 }
 
 // ===== DRAW (напрямую в tft) =====
@@ -525,5 +610,19 @@ void tetris_draw() {
         tft.setTextColor(COL_LTGRAY);
         tft.drawString("SW6 - menu", cx, cy + 14);
         tft.setTextDatum(TL_DATUM);
+    }
+    
+    // Отрисовка свечения диодов
+    if (gdiodeGlow > 0) {
+        tft.fillCircle(TET_GDIODE_X, TET_GDIODE_Y, TET_GDIODE_R, TET_COLOR_S);
+        if (gdiodeGlow > TET_DIODE_GLOW_FRAMES / 2) {
+            tft.drawCircle(TET_GDIODE_X, TET_GDIODE_Y, TET_GDIODE_R + 1, TET_COLOR_S);
+        }
+    }
+    if (rdiodeGlow > 0) {
+        tft.fillCircle(TET_RDIODE_X, TET_RDIODE_Y, TET_RDIODE_R, TET_COLOR_Z);
+        if (rdiodeGlow > TET_DIODE_GLOW_FRAMES / 2) {
+            tft.drawCircle(TET_RDIODE_X, TET_RDIODE_Y, TET_RDIODE_R + 1, TET_COLOR_Z);
+        }
     }
 }

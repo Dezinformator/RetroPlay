@@ -8,7 +8,7 @@
 #include "../../display.h"
 #include "../../joystick.h"
 #include "../../sdcard.h"
-#include "../../audio.h"  // для audio_set_volume / audio_get_volume в меню
+
 
 // ============================================================
 //  corgi_dash.cpp — TOP-DOWN РАННЕР ПРО КОРГИ
@@ -291,7 +291,7 @@ static void takeDamage() {
     if (nastyaMode || invulnTimer > 0) return;  // Nastya Mode или неуязвимость
     hp--;
     invulnTimer = INVULN_FRAMES;
-    corgi_play_sound(SND_HIT);
+    corgi_audio_play(CORGI_SFX_HIT);
     if (hp <= 0) {
         state = STATE_GAMEOVER;
         deathFrame = millis();
@@ -299,7 +299,7 @@ static void takeDamage() {
             hiscore = score;
             sdcard_save_hiscore(hiscore);
         }
-        corgi_play_sound(SND_GAME_OVER);
+        corgi_audio_play(CORGI_SFX_GAME_OVER);
     }
 }
 
@@ -335,6 +335,9 @@ void corgi_init() {
     for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = false;
 
     hiscore = sdcard_load_hiscore();
+    
+    // Инициализация звуковой системы игры
+    corgi_audio_init();
 }
 
 // ===== ОБНОВЛЕНИЕ ЛОГИКИ =====
@@ -364,7 +367,7 @@ void corgi_update() {
             int adj = joystick_axis_x();  // ось Y джойстика для изменения значений влево/вправо
             if (adj != 0) {
                 if (pauseSelection == 1) {  // Volume
-                    audio_set_volume(constrain(audio_get_volume() + adj * 10, 0, 255));
+                    corgi_audio_set_volume(constrain(corgi_audio_get_volume() + adj * 10, 0, 255));
                 } else if (pauseSelection == 2) {  // Brightness
                     display_brightness(constrain(display_get_brightness() + adj * 10, 0, 255));
                 }
@@ -456,7 +459,7 @@ void corgi_update() {
     // ── Прыжок ──
     if (joystick_just_pressed(BTN_SW2) && jumpFrame == 0) {
         jumpFrame = 1;
-        corgi_play_sound(SND_JUMP);
+        corgi_audio_play(CORGI_SFX_JUMP);
     }
     if (jumpFrame > 0) {
         jumpFrame++;
@@ -505,18 +508,18 @@ void corgi_update() {
             bonuses[i].active = false;
             if (bonuses[i].type == BONUS_BONE) {
                 score += 50;
-                corgi_play_sound(SND_COLLECT_BONE);
+                corgi_audio_play(CORGI_SFX_COLLECT);
             } else if (bonuses[i].type == BONUS_TOY) {
                 score += 100;
-                corgi_play_sound(SND_COLLECT_TOY);
+                corgi_audio_play(CORGI_SFX_COLLECT);
             } else if (bonuses[i].type == BONUS_FOOD) {
                 if (hp < MAX_HP) hp++;
-                corgi_play_sound(SND_COLLECT_FOOD);
+                corgi_audio_play(CORGI_SFX_COLLECT);
             } else if (bonuses[i].type == BONUS_SPEEDUP) {
                 speedupTimer = SPEEDUP_DURATION;
                 slowTimer = 0;  // сбрасываем замедление
                 slowMultiplier = 1.0f;
-                corgi_play_sound(SND_SPEEDUP);
+                corgi_audio_play(CORGI_SFX_LEVEL_UP);
             }
         }
     }
@@ -768,6 +771,9 @@ void corgi_update() {
             applySlow(CROW_SLOW, CROW_DURATION);
         }
     }
+    
+    // Генерация звуковых семплов для I2S (вызывать каждый кадр)
+    corgi_audio_update();
 }
 
 // ===== ОТРИСОВКА =====
@@ -1029,7 +1035,7 @@ void corgi_draw() {
             fb.drawString(items[i], SCR_W / 2, 115 + i * 20);
 
             if (i == 1 && pauseSelection == 1) {
-                fb.drawNumber(audio_get_volume(), SCR_W / 2, 130);
+                fb.drawNumber(corgi_audio_get_volume(), SCR_W / 2, 130);
             } else if (i == 2 && pauseSelection == 2) {
                 fb.drawNumber(display_get_brightness(), SCR_W / 2, 150);
             } else if (i == 3) {

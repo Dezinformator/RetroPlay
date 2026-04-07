@@ -1,169 +1,271 @@
-#include <Arduino.h>
-#include <driver/i2s.h>
 #include "audio.h"
-#include "config.h"
+#include <driver/i2s.h>
 
 // ============================================================
-//  audio.cpp — синтез звука через I2S + MAX98357
+//  audio.cpp — общая аудио система
+//  I2S + MAX98357 + микшер (SFX + музыка)
 // ============================================================
 
-#define I2S_PORT         I2S_NUM_0
-#define AUDIO_CHUNK_SAMPLES  256
-#define MAX_SEGMENTS          6
+// Конфигурация I2S
+#define I2S_NUM         I2S_NUM_0
+#define I2S_BCK_PIN     26  // BCLK
+#define I2S_WS_PIN      25  // LRC
+#define I2S_DATA_PIN    22  // DIN
+#define SAMPLE_RATE     22050
 
-int masterVolume = 180;   // теперь глобальная переменная
+// ═══════════════════════════════════════════════════════════
+//  ПЕРЕМЕННЫЕ
+// ═══════════════════════════════════════════════════════════
 
-void audio_set_volume(int v) {
+// Каналы звуковых эффектов
+static SoundChannel channels[MAX_CHANNELS];
+
+// Фоновая музыка
+static File musicFile;
+static bool musicPlaying = false;
+static bool musicLoop = false;
+static float musicVolume = 0.25;  // 25% громкость
+static int16_t musicBuffer[256];
+static int musicBufferPos = 0;
+static int musicBufferSize = 0;
+
+// Общая громкость (для меню)
+static int masterVolume = 200;
+
+// ═══════════════════════════════════════════════════════════
+//  ИНИЦИАЛИЗАЦИЯ I2S
+// ═══════════════════════════════════════════════════════════
+
+void audio_init() {
+    // Конфигурация I2S
+    i2s_config_t i2s_config = {
+        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+        .sample_rate = SAMPLE_RATE,
+        .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+        .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+        .dma_buf_count = 8,
+        .dma_buf_len = 64,
+        .use_apll = false,
+        .tx_desc_auto_clear = true,
+        .fixed_mclk = 0
+    };
+    
+    // Конфигурация пинов
+    i2s_pin_config_t pin_config = {
+        .bck_io_num = I2S_BCK_PIN,
+        .ws_io_num = I2S_WS_PIN,
+        .data_out_num = I2S_DATA_PIN,
+        .data_in_num = I2S_PIN_NO_CHANGE
+    };
+    
+    // Инициализация
+    i2s_driver_install(I2S_NUM, &i2s_config, 0, NULL);
+    i2s_set_pin(I2S_NUM, &pin_config);
+    i2s_zero_dma_buffer(I2S_NUM);
+    
+    // Очистка каналов
+    memset(channels, 0, sizeof(channels));
+    
+    Serial.println("[AUDIO] I2S инициализирован");
+}
+
+// ═══════════════════════════════════════════════════════════
+//  УПРАВЛЕНИЕ ГРОМКОСТЬЮ (для меню)
+// ═══════════════════════════════════════════════════════════
+
+void audio_set_master_volume(int v) {
     masterVolume = constrain(v, 0, 255);
 }
 
-int audio_get_volume() {
+int audio_get_master_volume() {
     return masterVolume;
 }
 
-// Формы волны
-enum WaveForm {
-    WAVE_SQUARE, WAVE_SINE, WAVE_NOISE, WAVE_SWEEP_DN, WAVE_SWEEP_UP
-};
+// ═══════════════════════════════════════════════════════════
+//  ПРЯМАЯ ЗАПИСЬ В I2S (для игр с синтезом)
+// ═══════════════════════════════════════════════════════════
 
-struct SfxSegment {
-    uint16_t freqHz;
-    uint16_t durationMs;
-    WaveForm wave;
-    uint8_t  volume;
-};
+void audio_write_samples(int16_t* buf, size_t len) {
+    // buf — массив стерео семплов (левый, правый, левый, правый...)
+    // len — количество семплов (не байт!)
+    size_t bytes_written;
+    i2s_write(I2S_NUM, buf, len * sizeof(int16_t), &bytes_written, portMAX_DELAY);
+}
 
-struct SfxDef {
-    uint8_t    segCount;
-    SfxSegment segs[MAX_SEGMENTS];
-};
+// ═══════════════════════════════════════════════════════════
+//  УПРАВЛЕНИЕ SFX КАНАЛАМИ
+// ═══════════════════════════════════════════════════════════
 
-static const SfxDef SFX_TABLE[] = {
-    { 2, {{880, 25, WAVE_SQUARE,   200}, {440, 20, WAVE_SWEEP_DN, 140}} },
-    { 3, {{220, 30,  WAVE_NOISE,   160}, {660, 60,  WAVE_SWEEP_UP,220}, {330, 40, WAVE_SWEEP_DN,180}} },
-    { 2, {{600, 20, WAVE_SQUARE,   180}, {300, 25, WAVE_SWEEP_DN, 120}} },
-    { 3, {{150, 40,  WAVE_NOISE,  220}, {100, 60,  WAVE_SQUARE, 200}, {0, 20, WAVE_SQUARE, 0}} },
-    { 4, {{80,  50,  WAVE_NOISE,   255}, {120, 80,  WAVE_NOISE,   200}, {60,  70,  WAVE_SWEEP_DN,160}, {40,  60,  WAVE_NOISE,   100}} },
-    { 4, {{523, 80,  WAVE_SINE, 180}, {659, 80,  WAVE_SINE, 180}, {784, 80,  WAVE_SINE, 200}, {1047,120, WAVE_SINE, 220}} },
-    { 3, {{440, 60,  WAVE_SINE, 160}, {660, 60,  WAVE_SINE, 180}, {880, 80,  WAVE_SINE, 200}} },
-    { 3, {{200, 40,  WAVE_SWEEP_UP, 180}, {800, 80,  WAVE_SQUARE,   200}, {400, 50,  WAVE_SWEEP_DN, 140}} },
-    { 2, {{330, 60, WAVE_SINE, 140}, {220, 60, WAVE_SINE, 100}} },
-};
+void channels_assign(uint8_t ch, const int16_t* data, uint32_t len, float vol) {
+    if (ch >= MAX_CHANNELS) return;
+    channels[ch].data = data;
+    channels[ch].length = len;
+    channels[ch].volume = vol;
+    channels[ch].position = 0;
+    channels[ch].active = false;
+}
 
-static bool     audioReady    = false;
-static int8_t   currSeg       = -1;
-static uint8_t  currSfxIdx    = 0;
-static uint32_t segSamplesLeft = 0;
-static float    phase          = 0.0f;
-static float    sweepFreq      = 0.0f;
+void channels_play(uint8_t ch) {
+    if (ch >= MAX_CHANNELS) return;
+    channels[ch].position = 0;
+    channels[ch].active = true;
+}
 
-static const uint8_t SFX_PRIORITY[] = {1,2,1,4,5,3,3,2,2};
-static uint8_t currPriority = 0;
+void channels_stop(uint8_t ch) {
+    if (ch >= MAX_CHANNELS) return;
+    channels[ch].active = false;
+}
 
-void audio_init() {
-    i2s_config_t cfg = {
-        .mode                 = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
-        .sample_rate          = I2S_SAMPLE_RATE,
-        .bits_per_sample      = I2S_BITS_PER_SAMPLE_16BIT,
-        .channel_format       = I2S_CHANNEL_FMT_RIGHT_LEFT,
-        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-        .intr_alloc_flags     = ESP_INTR_FLAG_LEVEL1,
-        .dma_buf_count        = 4,
-        .dma_buf_len          = AUDIO_CHUNK_SAMPLES,
-        .use_apll             = false,
-        .tx_desc_auto_clear   = true,
-    };
-    i2s_pin_config_t pins = {
-        .bck_io_num   = I2S_BCLK,
-        .ws_io_num    = I2S_LRCLK,
-        .data_out_num = I2S_DIN,
-        .data_in_num  = I2S_PIN_NO_CHANGE,
-    };
-    esp_err_t err = i2s_driver_install(I2S_PORT, &cfg, 0, NULL);
-    if (err != ESP_OK) {
-        Serial.printf("[AUDIO] i2s_driver_install error: %d\n", err);
+void channels_stop_all() {
+    for (int i = 0; i < MAX_CHANNELS; i++) {
+        channels[i].active = false;
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  УПРАВЛЕНИЕ ФОНОВОЙ МУЗЫКОЙ
+// ═══════════════════════════════════════════════════════════
+
+void audio_play_music(const char* filename, bool loop) {
+    // Останавливаем старую музыку
+    audio_stop_music();
+    
+    // Проверяем SD карту
+    if (!SD.begin()) {
+        Serial.println("[AUDIO] SD карта не готова");
         return;
     }
-    i2s_set_pin(I2S_PORT, &pins);
-    i2s_zero_dma_buffer(I2S_PORT);
-    audioReady = true;
-    Serial.println("[AUDIO] I2S OK (MAX98357)");
-}
-
-void audio_play(SoundEffect sfx) {
-    if (!audioReady) return;
-    uint8_t idx = (uint8_t)sfx;
-    if (idx >= sizeof(SFX_TABLE) / sizeof(SfxDef)) return;
-    if (currSeg >= 0 && SFX_PRIORITY[idx] < currPriority) return;
-
-    currSfxIdx    = idx;
-    currSeg       = 0;
-    currPriority  = SFX_PRIORITY[idx];
-    phase         = 0.0f;
-
-    const SfxSegment& seg = SFX_TABLE[idx].segs[0];
-    segSamplesLeft = (uint32_t)seg.durationMs * I2S_SAMPLE_RATE / 1000;
-    sweepFreq      = (float)seg.freqHz;
-}
-
-static int16_t synthSample(const SfxSegment& seg) {
-    if (seg.freqHz == 0) return 0;
-    float freq = seg.freqHz;
-    int16_t raw = 0;
-
-    if (seg.wave == WAVE_SWEEP_DN || seg.wave == WAVE_SWEEP_UP) freq = sweepFreq;
-    float phaseInc = freq / (float)I2S_SAMPLE_RATE;
-
-    switch (seg.wave) {
-        case WAVE_SQUARE: raw = (phase < 0.5f) ? 8000 : -8000; break;
-        case WAVE_SINE:   raw = (int16_t)(sinf(phase * 2.0f * 3.14159f) * 8000.0f); break;
-        case WAVE_NOISE:  raw = (int16_t)((random(65536) - 32768) >> 2); break;
-        case WAVE_SWEEP_DN:
-            raw = (phase < 0.5f) ? 8000 : -8000;
-            sweepFreq *= 0.9998f; if (sweepFreq < 40.0f) sweepFreq = 40.0f;
-            phaseInc = sweepFreq / (float)I2S_SAMPLE_RATE;
-            break;
-        case WAVE_SWEEP_UP:
-            raw = (phase < 0.5f) ? 8000 : -8000;
-            sweepFreq *= 1.0002f; if (sweepFreq > 4000.0f) sweepFreq = 4000.0f;
-            phaseInc = sweepFreq / (float)I2S_SAMPLE_RATE;
-            break;
+    
+    // Проверяем файл
+    if (!SD.exists(filename)) {
+        Serial.printf("[AUDIO] Музыка не найдена: %s\n", filename);
+        return;
     }
-
-    phase += phaseInc;
-    if (phase >= 1.0f) phase -= 1.0f;
-
-    return (int16_t)((int32_t)raw * seg.volume / 255 * masterVolume / 255);
+    
+    // Открываем файл
+    musicFile = SD.open(filename, FILE_READ);
+    if (!musicFile) {
+        Serial.printf("[AUDIO] Ошибка открытия: %s\n", filename);
+        return;
+    }
+    
+    // Проверяем размер (минимум 44 байта для WAV заголовка)
+    if (musicFile.size() < 44) {
+        Serial.println("[AUDIO] Файл слишком маленький");
+        musicFile.close();
+        return;
+    }
+    
+    // Пропускаем WAV заголовок (44 байта)
+    musicFile.seek(44);
+    
+    // Инициализируем переменные
+    musicPlaying = true;
+    musicLoop = loop;
+    musicBufferPos = 0;
+    musicBufferSize = 0;
+    
+    Serial.printf("[AUDIO] Музыка запущена: %s (loop=%d)\n", filename, loop);
 }
+
+void audio_stop_music() {
+    if (musicFile) {
+        musicFile.close();
+    }
+    musicPlaying = false;
+    musicBufferPos = 0;
+    musicBufferSize = 0;
+}
+
+void audio_set_music_volume(float volume) {
+    musicVolume = constrain(volume, 0.0, 1.0);
+}
+
+bool audio_is_music_playing() {
+    return musicPlaying;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  ГЕНЕРАЦИЯ АУДИО (вызывается каждый кадр)
+// ═══════════════════════════════════════════════════════════
 
 void audio_update() {
-    if (!audioReady || currSeg < 0) return;
-
-    const SfxDef& sfx = SFX_TABLE[currSfxIdx];
-    static int16_t buf[AUDIO_CHUNK_SAMPLES * 2];
-    int i = 0;
-
-    while (i < AUDIO_CHUNK_SAMPLES) {
-        if (segSamplesLeft == 0) {
-            currSeg++;
-            if (currSeg >= sfx.segCount) {
-                while (i < AUDIO_CHUNK_SAMPLES) { buf[i*2] = 0; buf[i*2+1] = 0; i++; }
-                currSeg = -1; currPriority = 0; break;
-            }
-            phase = 0.0f;
-            const SfxSegment& ns = sfx.segs[currSeg];
-            segSamplesLeft = (uint32_t)ns.durationMs * I2S_SAMPLE_RATE / 1000;
-            sweepFreq = (float)ns.freqHz;
+    // ═══ ГЕНЕРАЦИЯ SFX ═══
+    int32_t sfx_sample = 0;
+    
+    for (int ch = 0; ch < MAX_CHANNELS; ch++) {
+        if (!channels[ch].active) continue;
+        
+        SoundChannel* c = &channels[ch];
+        
+        // Читаем семпл из PROGMEM
+        if (c->position < c->length) {
+            int16_t sample = pgm_read_word(&c->data[c->position]);
+            sample = (int16_t)(sample * c->volume);
+            sfx_sample += sample;
+            c->position++;
+        } else {
+            c->active = false;  // звук закончился
         }
-
-        const SfxSegment& seg = sfx.segs[currSeg];
-        int16_t s = synthSample(seg);
-        buf[i*2]   = s;
-        buf[i*2+1] = s;
-        segSamplesLeft--;
-        i++;
     }
-
-    size_t bytesWritten = 0;
-    i2s_write(I2S_PORT, buf, sizeof(buf), &bytesWritten, 0);
+    
+    // ═══ ЧТЕНИЕ МУЗЫКИ ═══
+    int32_t music_sample = 0;
+    
+    if (musicPlaying && musicFile) {
+        // Если буфер пуст, читаем новый блок с SD
+        if (musicBufferPos >= musicBufferSize) {
+            musicBufferSize = musicFile.read(
+                (uint8_t*)musicBuffer, 
+                sizeof(musicBuffer)
+            ) / 2;  // делим на 2 потому что int16_t = 2 байта
+            
+            musicBufferPos = 0;
+            
+            // Если файл закончился
+            if (musicBufferSize == 0) {
+                if (musicLoop) {
+                    // Начинаем заново (пропускаем заголовок)
+                    musicFile.seek(44);
+                    musicBufferSize = musicFile.read(
+                        (uint8_t*)musicBuffer, 
+                        sizeof(musicBuffer)
+                    ) / 2;
+                    musicBufferPos = 0;
+                } else {
+                    // Останавливаем
+                    audio_stop_music();
+                }
+            }
+        }
+        
+        // Читаем семпл из буфера
+        if (musicBufferPos < musicBufferSize) {
+            int16_t raw_sample = musicBuffer[musicBufferPos++];
+            music_sample = (int32_t)(raw_sample * musicVolume);
+        }
+    }
+    
+    // ═══ МИКШЕР: СКЛАДЫВАЕМ SFX + МУЗЫКУ ═══
+    int32_t mixed = sfx_sample + music_sample;
+    
+    // Применяем общую громкость
+    mixed = (mixed * masterVolume) / 255;
+    
+    // Защита от клиппинга (переполнения)
+    if (mixed > 32767) {
+        mixed = 32767;
+    } else if (mixed < -32768) {
+        mixed = -32768;
+    }
+    
+    // ═══ ОТПРАВКА В I2S ═══
+    int16_t output = (int16_t)mixed;
+    
+    // Стерео (оба канала одинаковые)
+    int16_t stereo[2] = {output, output};
+    size_t bytes_written;
+    i2s_write(I2S_NUM, stereo, sizeof(stereo), &bytes_written, portMAX_DELAY);
 }

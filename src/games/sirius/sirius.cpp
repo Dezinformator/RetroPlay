@@ -2,10 +2,10 @@
 #include "sprites.h"
 #include "display.h"
 #include "joystick.h"
-#include "audio.h"
+#include "sirius_audio.h"
+#include "sirius_config.h"
 #include "sdcard.h"
 #include "level1.h"
-#include "config.h"
 #include <math.h>
 
 // ============================================================
@@ -75,7 +75,7 @@ void enemy_bullet_fire(float x,float y,float vx,float vy,uint8_t type) {
 
 void player_take_hit() {
     if (player.invTimer>0||nastyaMode) return;
-    if (fx.hasShield) { fx.hasShield=false; audio_play(SFX_SHIELD_END); return; }
+    if (fx.hasShield) { fx.hasShield=false; sirius_audio_play(SFX_SHIELD_END); return; }
     player.lives--;
     // Сбрасываем все оружейные бонусы при смерти
     fx.has3way=false; fx.hasLaser=false; fx.hasCrossed=false;
@@ -83,10 +83,10 @@ void player_take_hit() {
     // Сбрасываем счётчики дропа — после смерти оружие выпадет быстро
     killsSinceWeapon=0; killsSinceAny=0; weaponDropped=false;
     spawn_explosion(player.x+PLAYER_W/2.0f,(float)player.y+PLAYER_H/2.0f,2);
-    audio_play(SFX_PLAYER_HIT);
+    sirius_audio_play(SFX_PLAYER_HIT);
     player.invTimer=PLAYER_INV_FRAMES;
     if (player.lives<=0) {
-        audio_play(SFX_EXPLOSION);
+        sirius_audio_play(SFX_EXPLOSION);
         gameState=STATE_GAME_OVER;
         if (player.score>player.hiScore) {
             player.hiScore=player.score;
@@ -95,7 +95,7 @@ void player_take_hit() {
     } else gameState=STATE_PLAYER_DEAD;
 }
 
-void level_complete() { gameState=STATE_STAGE_CLEAR; audio_play(SFX_STAGE_CLEAR); }
+void level_complete() { gameState=STATE_STAGE_CLEAR; sirius_audio_play(SFX_STAGE_CLEAR); }
 
 // ============================================================
 //  Спавн врагов
@@ -245,22 +245,22 @@ static void applyPU(uint8_t t) {
         // Оружия взаимоисключающие
         case PU_3WAY:
             fx.hasLaser=false; fx.hasCrossed=false;
-            fx.has3way=true; audio_play(SFX_EXTRA_LIFE); break;
+            fx.has3way=true; sirius_audio_play(SFX_EXTRA_LIFE); break;
         case PU_LASER:
             fx.has3way=false; fx.hasCrossed=false;
             fx.hasLaser=true; fx.laserCooldown=0; fx.laserTickCount=0;
-            audio_play(SFX_BOMB); break;
+            sirius_audio_play(SFX_BOMB); break;
         case PU_CROSSED:
             fx.has3way=false; fx.hasLaser=false;
-            fx.hasCrossed=true; audio_play(SFX_EXTRA_LIFE); break;
-        case PU_RAPID:   fx.hasRapid=true; audio_play(SFX_EXTRA_LIFE); break;
-        case PU_SHIELD:  fx.hasShield=true; audio_play(SFX_EXTRA_LIFE); break;
+            fx.hasCrossed=true; sirius_audio_play(SFX_EXTRA_LIFE); break;
+        case PU_RAPID:   fx.hasRapid=true; sirius_audio_play(SFX_EXTRA_LIFE); break;
+        case PU_SHIELD:  fx.hasShield=true; sirius_audio_play(SFX_EXTRA_LIFE); break;
         case PU_BOMB:
-            if(fx.bombs<MAX_BOMBS){fx.bombs++;audio_play(SFX_EXTRA_LIFE);} break;
-        case PU_BONUS_PTS: fx.timerBonusPts=PU_DURATION_BONUS_PTS; audio_play(SFX_EXTRA_LIFE); break;
-        case PU_COIN:    player.score+=200; audio_play(SFX_ENEMY_HIT); break;
-        case PU_EXTRA_LIFE:player.lives=min((int)player.lives+1,5); audio_play(SFX_EXTRA_LIFE); break;
-        case PU_SPEEDUP: fx.timerSpeedup=PU_DURATION_SPEEDUP; audio_play(SFX_EXTRA_LIFE); break;
+            if(fx.bombs<MAX_BOMBS){fx.bombs++;sirius_audio_play(SFX_EXTRA_LIFE);} break;
+        case PU_BONUS_PTS: fx.timerBonusPts=PU_DURATION_BONUS_PTS; sirius_audio_play(SFX_EXTRA_LIFE); break;
+        case PU_COIN:    player.score+=200; sirius_audio_play(SFX_ENEMY_HIT); break;
+        case PU_EXTRA_LIFE:player.lives=min((int)player.lives+1,5); sirius_audio_play(SFX_EXTRA_LIFE); break;
+        case PU_SPEEDUP: fx.timerSpeedup=PU_DURATION_SPEEDUP; sirius_audio_play(SFX_EXTRA_LIFE); break;
     }
 }
 
@@ -270,13 +270,13 @@ static void applyPU(uint8_t t) {
 static void hit_enemy(int idx, uint8_t dmg) {
     Enemy& e=enemies[idx];
     e.hp-=dmg; e.hitFlash=HIT_FLASH_FRAMES;
-    audio_play(SFX_ENEMY_HIT);
+    sirius_audio_play(SFX_ENEMY_HIT);
     if (e.hp<=0) {
         uint16_t pts=ENEMY_SCORE(e.type)*(fx.timerBonusPts>0?2:1);
         player.score+=pts;
         spawn_explosion(e.x+ENEMY_W(e.type)/2.0f,e.y+ENEMY_H(e.type)/2.0f,
                         e.type==ETYPE_OCTOPUS?2:1);
-        audio_play(SFX_EXPLOSION);
+        sirius_audio_play(SFX_EXPLOSION);
         tryDrop(e.x+ENEMY_W(e.type)/2.0f-12,e.y);
         e.active=false;
     }
@@ -399,7 +399,7 @@ static void firePlayer() {
     }
     // Чередуем вид пули
     fx.shotToggle = !fx.shotToggle;
-    audio_play(SFX_SHOOT);
+    sirius_audio_play(SFX_SHOOT);
 }
 
 // ============================================================
@@ -435,7 +435,7 @@ static void update_laser() {
 static void useBomb() {
     if (fx.bombs==0) return;
     fx.bombs--;
-    audio_play(SFX_EXPLOSION);
+    sirius_audio_play(SFX_EXPLOSION);
     for (int i=0;i<MAX_ENEMIES;i++) {
         if (!enemies[i].active) continue;
         spawn_explosion(enemies[i].x+ENEMY_W(enemies[i].type)/2.0f,
@@ -530,7 +530,7 @@ void game_update() {
         int adj=joystick_axis_x();
         static uint32_t lastAdj=0;
         if (millis()-lastAdj>100&&adj!=0){
-            if(pauseSel==0)audio_set_volume(constrain(audio_get_volume()+adj*SETTINGS_STEP,0,255));
+            if(pauseSel==0)sirius_audio_set_volume(constrain(sirius_audio_get_volume()+adj*SETTINGS_STEP,0,255));
             else if(pauseSel==1)display_brightness(constrain(display_get_brightness()+adj*SETTINGS_STEP,0,255));
             lastAdj=millis();
         }
@@ -656,6 +656,9 @@ void game_update() {
         if (stars[i].y>=GAME_BOT){stars[i].y=GAME_TOP;stars[i].x=random(0,SCR_W);}
     }
     update_explosions();
+    
+    // Звук — генерация семплов для I2S (вызывать каждый кадр)
+    sirius_audio_update();
 }
 
 // ============================================================
@@ -754,7 +757,7 @@ void game_draw() {
             fb.setTextColor(i==pauseSel?COL_YELLOW:COL_WHITE);
             fb.setTextDatum(TL_DATUM);fb.drawString(lbl[i],28,y0+i*26);
             fb.setTextDatum(TR_DATUM);
-            if(i==0)fb.drawNumber(audio_get_volume(),SCR_W-28,y0+i*26);
+            if(i==0)fb.drawNumber(sirius_audio_get_volume(),SCR_W-28,y0+i*26);
             else if(i==1)fb.drawNumber(display_get_brightness(),SCR_W-28,y0+i*26);
             else{fb.setTextColor(nastyaMode?COL_GREEN:COL_LTGRAY);fb.drawString(nastyaMode?"ON":"OFF",SCR_W-28,y0+i*26);}
         }

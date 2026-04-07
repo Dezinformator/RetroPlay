@@ -1,6 +1,6 @@
 #pragma once
 #include <Arduino.h>
-#include "config.h"
+#include "sirius_config.h"
 
 enum GameState {
     STATE_PLAYING, STATE_PAUSED,

@@ -1,4 +1,5 @@
 #include "sprites.h"
+#include "sirius_config.h"  // константы игры (ETYPE_COUNT, ENEMY_W, PU_COUNT и т.д.)
 #include "config.h"
 
 static void drawExhaust(int16_t cx, int16_t cy, bool p) {

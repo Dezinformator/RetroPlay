@@ -4,7 +4,7 @@
 #include "config.h"
 #include "joystick.h"
 #include "display.h"
-#include "audio.h"
+#include "audio.h"     // общий модуль для громкости
 #include "sdcard.h"
 
 #include "a_stamper.h"
@@ -97,7 +97,7 @@ static int       prevBlink      = -1;
 static MenuState prevState      = MENU_BOOT;
 
 void menu_init() {
-    audio_set_volume(SETTINGS_VOL_DEFAULT);
+    audio_set_master_volume(SETTINGS_VOL_DEFAULT);
     display_brightness(SETTINGS_BL_DEFAULT);
     state      = MENU_BOOT;
     selected   = 0;
@@ -144,7 +144,7 @@ bool menu_update() {
         int adj = joystick_axis_x();
         if (adj != 0) {
             if (settingSel == 0)
-                audio_set_volume(constrain(audio_get_volume() + adj * SETTINGS_STEP, 0, 255));
+                audio_set_master_volume(constrain(audio_get_master_volume() + adj * SETTINGS_STEP, 0, 255));
             else
                 display_brightness(constrain(display_get_brightness() + adj * SETTINGS_STEP, 0, 255));
             lastAdj = millis();
@@ -248,7 +248,7 @@ void menu_draw() {
         tft.drawString("SETTINGS", SCR_W / 2, 220);
 
         const char* labels[] = { "VOLUME", "BRIGHTNESS" };
-        int vals[] = { audio_get_volume(), display_get_brightness() };
+        int vals[] = { audio_get_master_volume(), display_get_brightness() };
         for (int i = 0; i < 2; i++) {
             tft.setTextColor(i == settingSel ? (blinkOn ? TFT_YELLOW : TFT_BLACK) : TFT_WHITE);
             tft.setTextDatum(TL_DATUM);

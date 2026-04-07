@@ -2,8 +2,8 @@
 #include "sirius.h"
 #include "sprites.h"
 #include "display.h"
-#include "config.h"
-#include "audio.h"
+#include "sirius_config.h"
+#include "sirius_audio.h"
 #include <math.h>
 
 // ============================================================

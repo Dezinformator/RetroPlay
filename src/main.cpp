@@ -3,7 +3,7 @@
 #include "display.h"
 #include "joystick.h"
 #include "sdcard.h"
-#include "audio.h"
+#include "audio.h"        // общий модуль I2S
 #include "sirius.h"
 #include "tetris.h"
 #include "corgi_dash.h"
@@ -106,7 +106,7 @@ void setup() {
     bootPendingDone("SD CARD", sdOk);
 
     bootPending("AUDIO");
-    audio_init();
+    audio_init();  // ИСПРАВЛЕНО: было audio_init_i2s()
     bootPendingDone("AUDIO");
 
     bootPending("WIFI");
