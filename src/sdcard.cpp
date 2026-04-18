@@ -19,7 +19,7 @@ bool sdcard_init() {
 
     // 5 попыток с нарастающей паузой
     for (int attempt = 1; attempt <= 5; attempt++) {
-        if (SD.begin(SD_CS, sdSPI, 250000)) {
+        if (SD.begin(SD_CS, sdSPI, 18000000)) {
             _ready = true;
             uint64_t sizeMB = SD.cardSize() / (1024 * 1024);
             Serial.printf("[SD] OK. Размер: %llu МБ\n", sizeMB);

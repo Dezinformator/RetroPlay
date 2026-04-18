@@ -7,6 +7,7 @@
 #include "sirius.h"
 #include "tetris.h"
 #include "corgi_dash.h"
+#include "racing.h"
 #include "menu.h"
 #include "wifi_upload.h"
 #include "BubbleSans.h"
@@ -69,6 +70,9 @@ static void startSelectedGame(int gameId) {
     } else if (gameId == 2) {
         Serial.println("[MAIN] Запуск: CORGI DASH");
         corgi_init();
+    } else if (gameId == 3) { // ДОБАВЛЕНО
+        Serial.println("[MAIN] Запуск: RACING");
+        racing_init();
     }
 }
 
@@ -78,6 +82,7 @@ static void returnToMenu() {
     Serial.println("[MAIN] Возврат в меню");
     if (activeGame == 1) tetris_release();
     if (activeGame == 2) corgi_release();
+    if (activeGame == 3) racing_release();
     activeGame = -1;
     inMenu = true;
     menu_init();
@@ -164,6 +169,9 @@ void loop() {
                 game_update();
                 game_draw();
                 display_flush();
+                if (game_wants_menu()) {   // SW5 на паузе → выход в главное меню
+                    returnToMenu();
+                }
             } else if (activeGame == 1) {
                 tetris_update();
                 tetris_draw();
@@ -176,6 +184,13 @@ void loop() {
                 corgi_draw();
                 // Corgi Dash сигнализирует о конце → возврат в меню
                 if (corgi_finished()) {
+                    returnToMenu();
+                }
+            } else if (activeGame == 3) { // ДОБАВЛЕНО
+                racing_update();
+                racing_draw();
+                display_flush();
+                if (racing_finished()) {
                     returnToMenu();
                 }
             }

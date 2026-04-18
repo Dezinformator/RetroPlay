@@ -88,6 +88,7 @@ extern bool           nastyaMode;
 void game_init();
 void game_update();
 void game_draw();
+bool game_wants_menu();  // true когда игрок нажал SW5 на паузе → выход в главное меню
 
 void enemy_spawn_strider(float x, float y, float speedY, uint8_t shootInterval);
 void enemy_spawn_stinger_group(float* xs, uint8_t count, uint8_t groupId);

@@ -85,7 +85,7 @@ static const uint32_t BOOT_MS    = 2000;
 static const int      BLINK_RATE = 45;
 
 // Количество пунктов в главном меню (игры + настройки)
-#define MENU_ITEMS 4  // SIRIUS, TETRIS, CORGI DASH, SETTINGS
+#define MENU_ITEMS 5  // ИЗМЕНЕНО: SIRIUS, TETRIS, CORGI DASH, RACING, SETTINGS
 
 // Выбранная игра для запуска
 static int launchGame = -1;  // 0=Sirius, 1=Tetris
@@ -151,7 +151,7 @@ bool menu_update() {
         }
     }
 
-    if (joystick_just_pressed(BTN_SW6)) {
+     if (joystick_just_pressed(BTN_SW6)) {
         if (state == MENU_MAIN) {
             if (selected == 0) {
                 // Запуск SIRIUS
@@ -164,6 +164,10 @@ bool menu_update() {
             } else if (selected == 2) {
                 // Запуск CORGI DASH
                 launchGame = 2;
+                return true;
+            } else if (selected == 3) { // ДОБАВЛЕНО
+                // Запуск RACING
+                launchGame = 3;
                 return true;
             } else {
                 // SETTINGS
@@ -219,10 +223,11 @@ void menu_draw() {
         // Пункты меню: SIRIUS, TETRIS, CORGI DASH, SETTINGS
         // Позиции Y подобраны под фон menu_bg.raw
         struct { const char* name; int y; bool useStamper; } items[] = {
-            { "SIRIUS",     210, true  },
-            { "TETRIS",     235, false },
-            { "CORGI DASH", 260, false },
-            { "SETTINGS",   285, false },
+            { "SIRIUS",     190, true  }, // Слегка подняли, чтобы вместить всё
+            { "TETRIS",     215, false },
+            { "CORGI",      240, false }, // Сократил название, чтобы не ломать верстку
+            { "RACING",     265, false }, // ДОБАВЛЕНО
+            { "SETTINGS",   290, false },
         };
 
         for (int i = 0; i < MENU_ITEMS; i++) {

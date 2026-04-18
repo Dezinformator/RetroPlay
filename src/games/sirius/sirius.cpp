@@ -25,6 +25,7 @@ bool           nastyaMode;
 
 static struct Star { uint8_t x; int16_t y; uint8_t spd; uint16_t col; } stars[STAR_COUNT];
 static int pauseSel = 0;
+static bool wantsMenu = false;  // флаг выхода в главное меню (SW5 на паузе)
 
 // Счётчики системы дропов — объявляем здесь чтобы player_take_hit мог их сбросить
 static uint8_t killsSinceWeapon = 0;
@@ -498,7 +499,7 @@ void game_init() {
     player.score=0;
     player.hiScore=sdcard_ready()?sdcard_load_hiscore():0;
     player.invTimer=0;
-    nastyaMode=false; pauseSel=0;
+    nastyaMode=false; pauseSel=0; wantsMenu=false;
 
     for (int i=0;i<STAR_COUNT;i++) {
         stars[i].x=random(0,SCR_W); stars[i].y=random(GAME_TOP,GAME_BOT);
@@ -508,6 +509,14 @@ void game_init() {
     }
     gameState=STATE_PLAYING; frameCount=0;
     level1_init();
+
+    // Запускаем аудио-модуль (без этого вызова audioReady=false и звука нет)
+    sirius_audio_init();
+}
+
+// Возвращает true когда игрок нажал SW5 на паузе — сигнал main.cpp вернуться в меню
+bool game_wants_menu() {
+    return wantsMenu;
 }
 
 static void update_explosions() {
@@ -535,6 +544,7 @@ void game_update() {
             lastAdj=millis();
         }
         if(joystick_just_pressed(BTN_SW1))nastyaMode=!nastyaMode;
+        if(joystick_just_pressed(BTN_SW5)){ sirius_audio_release(); wantsMenu=true; return; }  // SW5 → главное меню
         if(joystick_just_pressed(BTN_SW6))gameState=STATE_PLAYING;
         update_explosions(); return;
     }
@@ -762,7 +772,7 @@ void game_draw() {
             else{fb.setTextColor(nastyaMode?COL_GREEN:COL_LTGRAY);fb.drawString(nastyaMode?"ON":"OFF",SCR_W-28,y0+i*26);}
         }
         fb.setTextColor(COL_LTGRAY);fb.setTextDatum(MC_DATUM);
-        fb.drawString("SW1=NASTYA SW3=BOMB SW6=GO",SCR_W/2,SCR_H/2+58);
+        fb.drawString("SW1=NASTYA SW5=MENU SW6=GO",SCR_W/2,SCR_H/2+58);
     }
     if (gameState==STATE_GAME_OVER) {
         fb.setTextDatum(MC_DATUM);fb.setTextColor(COL_RED);fb.setTextSize(2);
